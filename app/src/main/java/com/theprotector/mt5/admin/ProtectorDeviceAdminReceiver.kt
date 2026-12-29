@@ -1,0 +1,38 @@
+package com.theprotector.mt5.admin
+
+import android.app.admin.DeviceAdminReceiver
+import android.content.Context
+import android.content.Intent
+import com.theprotector.mt5.ProtectorApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class ProtectorDeviceAdminReceiver : DeviceAdminReceiver() {
+
+    override fun onEnabled(context: Context, intent: Intent) {
+        super.onEnabled(context, intent)
+        val app = context.applicationContext as? ProtectorApp ?: return
+        CoroutineScope(Dispatchers.Default).launch {
+            app.repository.logSystemEvent("ADMIN", "Device Admin enabled")
+        }
+    }
+
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        val app = context.applicationContext as? ProtectorApp
+        if (app != null) {
+            CoroutineScope(Dispatchers.Default).launch {
+                app.repository.logSystemEvent("TAMPER", "Attempted to disable Device Admin")
+            }
+        }
+        return "The Protector 🔥 enforces a 24-hour cooldown before protection should be removed."
+    }
+
+    override fun onDisabled(context: Context, intent: Intent) {
+        super.onDisabled(context, intent)
+        val app = context.applicationContext as? ProtectorApp ?: return
+        CoroutineScope(Dispatchers.Default).launch {
+            app.repository.logSystemEvent("TAMPER", "Device Admin disabled")
+        }
+    }
+}

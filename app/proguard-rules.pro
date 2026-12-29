@@ -1,0 +1,5 @@
+-keep class com.theprotector.mt5.accessibility.** { *; }
+-keep class com.theprotector.mt5.admin.** { *; }
+-keep class com.theprotector.mt5.service.** { *; }
+-keep class com.theprotector.mt5.receiver.** { *; }
+-keep class com.theprotector.mt5.data.db.** { *; }

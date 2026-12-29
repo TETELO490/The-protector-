@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="protector_bg">#000000</color>
+    <color name="protector_flame">#FF5722</color>
+    <color name="protector_surface">#161A22</color>
+</resources>

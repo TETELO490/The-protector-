@@ -1,0 +1,6 @@
+{
+  "name": "The Protector 🔥",
+  "description": "Native Android (Kotlin + Jetpack Compose) MT5 trading discipline app with Accessibility screen reading, WindowManager overlays, Room + DataStore persistence, Device Admin, and Codemagic CI build configuration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
