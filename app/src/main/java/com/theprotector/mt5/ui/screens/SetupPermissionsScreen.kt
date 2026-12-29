@@ -41,11 +41,21 @@ import com.theprotector.mt5.util.PermissionChecker
 @Composable
 fun SetupPermissionsScreen(
     permissions: PermissionStatus,
+    protectionStarted: Boolean = false,
     onRequestNotificationRuntime: () -> Unit,
     onStartProtection: () -> Unit
 ) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
+    val enabledCount = listOf(
+        permissions.accessibilityEnabled,
+        permissions.overlayGranted,
+        permissions.usageAccessGranted,
+        permissions.notificationsGranted,
+        permissions.deviceAdminEnabled,
+        permissions.ignoringBatteryOptimizations,
+        permissions.vibratorAvailable
+    ).count { it }
 
     Column(
         modifier = Modifier
@@ -54,19 +64,31 @@ fun SetupPermissionsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                text = "Permission Setup",
+                color = TextPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "$enabledCount of 7 enabled",
+                color = TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         Text(
-            text = "The Protector 🔥",
-            color = TextPrimary,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            text = "Permission Setup Checklist. Protection cannot start until Accessibility Service and Display Over Other Apps are both ON.",
+            text = "Protection cannot start until Accessibility Service and Display Over Other Apps are both ON.",
             color = TextSecondary,
-            fontSize = 14.sp
+            fontSize = 13.sp
         )
 
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(2.dp))
 
         PermissionRowCard(
             title = "1. Accessibility Service",
@@ -139,6 +161,40 @@ fun SetupPermissionsScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, BorderSubtle)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (permissions.requiredReady) {
+                        if (protectionStarted) "Protection checklist ready" else "Required permissions are ON"
+                    } else {
+                        "Waiting on Accessibility and Overlay"
+                    },
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Text(
+                    text = "On Android 13–15 sideloaded APKs, open App info -> Allow restricted settings before enabling Accessibility Service.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp
+                )
+                OutlinedButton(
+                    onClick = { PermissionChecker.openAppDetailsSettings(context) },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Open App Info", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
         Button(
             onClick = onStartProtection,
             enabled = permissions.requiredReady,
@@ -152,10 +208,10 @@ fun SetupPermissionsScreen(
             )
         ) {
             Text(
-                text = if (permissions.requiredReady) {
-                    "START PROTECTION"
-                } else {
-                    "Turn ON Accessibility + Overlay First"
+                text = when {
+                    !permissions.requiredReady -> "Turn ON Accessibility + Overlay First"
+                    protectionStarted -> "RETURN TO HOME"
+                    else -> "START PROTECTION"
                 },
                 fontWeight = FontWeight.Bold,
                 fontSize = 15.sp,

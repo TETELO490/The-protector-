@@ -74,6 +74,24 @@ object SessionClock {
             .format(dateFormatter)
     }
 
+    /**
+     * Tier 2 timing (strictly London 08:50 SAST, never NY, never mid-session):
+     * - Before 08:50 SAST today -> applies TODAY at 08:50 SAST (stays for NY same day)
+     * - At/after 08:50 SAST (during London, between sessions, during NY, or evening) -> TOMORROW at 08:50 SAST
+     */
+    fun nextLondonEffectiveDateAndEpoch(
+        trustedEpochMs: Long,
+        londonStartHhMm: String = "08:50"
+    ): Pair<String, Long> {
+        val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trustedEpochMs), sastZone)
+        val today = zdt.toLocalDate()
+        val nowTime = zdt.toLocalTime()
+        val londonStart = parseTime(londonStartHhMm, LocalTime.of(8, 50))
+        val targetDate = if (nowTime.isBefore(londonStart)) today else today.plusDays(1)
+        val targetZdt = ZonedDateTime.of(targetDate, londonStart, sastZone)
+        return targetDate.format(dateFormatter) to targetZdt.toInstant().toEpochMilli()
+    }
+
     fun formatDateTimeSast(epochMs: Long): String {
         return ZonedDateTime.ofInstant(Instant.ofEpochMilli(epochMs), sastZone)
             .format(dateTimeFormatter)

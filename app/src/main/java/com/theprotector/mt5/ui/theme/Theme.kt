@@ -6,8 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 val BgDark = Color(0xFF000000)
-val SurfaceDark = Color(0xB0090B0F)
-val SurfaceCard = Color(0x940D1016)
+val SurfaceDark = Color(0xD907080B)
+val SurfaceCard = Color(0x8A090B0F)
 val BorderSubtle = Color(0xFF332D22)
 val FlameOrange = Color(0xFFFF5722)
 val EmberAmber = Color(0xFFFFAB40)

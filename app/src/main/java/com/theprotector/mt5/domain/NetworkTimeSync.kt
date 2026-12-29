@@ -15,7 +15,7 @@ data class NetworkTimeResult(
 
 /**
  * Fetches authoritative UTC time from HTTPS Date response headers so session
- * windows, 24-hour anti-bypass timers, and 5-minute unlock windows ignore
+ * windows and 24-hour auto-apply Tier 1 timers ignore
  * manual phone clock changes. Sends zero trading or personal data.
  */
 object NetworkTimeSync {

@@ -2,24 +2,37 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccountMode,
   BYPASS_REQUEST_META,
-  BypassRequestType,
   EventLogEntry,
+  GUARD_CONTROL_KEYS,
+  GuardControlKey,
+  GuardControlState,
+  PendingSessionTimes,
+  PendingTier2Item,
   PermissionChecklist,
   PersistedProtectorState,
   RulesConfig,
+  Tier2FieldKey,
 } from '../types';
 import {
   evaluateSastSession,
-  formatCountdown,
   formatDateTimeSast,
+  getNextLondonEffective,
   getTodayDateSast,
-  getTomorrowDateSast,
 } from '../utils/sastClock';
 
-const STORAGE_KEY = 'the_protector_web_preview_v2';
-const UNINSTALL_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours
-const UNLOCK_WINDOW_MS = 5 * 60 * 1000; // 5 minutes ONLY
+const STORAGE_KEY = 'the_protector_web_preview_v3';
+const TIER1_DELAY_MS = 24 * 60 * 60 * 1000; // Exact 24h after Save
 const CLOCK_DRIFT_THRESHOLD_MS = 120_000; // 2 minutes
+
+function defaultGuardControls(): Record<GuardControlKey, GuardControlState> {
+  return {
+    UNINSTALL: { key: 'UNINSTALL', active: true, pendingOff: false, savedAtEpochMs: 0, savedAtSast: '', appliesAtEpochMs: 0, appliesLabelSast: '' },
+    DISABLE_ACCESSIBILITY: { key: 'DISABLE_ACCESSIBILITY', active: true, pendingOff: false, savedAtEpochMs: 0, savedAtSast: '', appliesAtEpochMs: 0, appliesLabelSast: '' },
+    FORCE_STOP: { key: 'FORCE_STOP', active: true, pendingOff: false, savedAtEpochMs: 0, savedAtSast: '', appliesAtEpochMs: 0, appliesLabelSast: '' },
+    CLEAR_DATA: { key: 'CLEAR_DATA', active: true, pendingOff: false, savedAtEpochMs: 0, savedAtSast: '', appliesAtEpochMs: 0, appliesLabelSast: '' },
+    TIME_CHANGE: { key: 'TIME_CHANGE', active: true, pendingOff: false, savedAtEpochMs: 0, savedAtSast: '', appliesAtEpochMs: 0, appliesLabelSast: '' },
+  };
+}
 
 function createInitialState(nowMs: number): PersistedProtectorState {
   const today = getTodayDateSast(nowMs);
@@ -45,14 +58,25 @@ function createInitialState(nowMs: number): PersistedProtectorState {
       newYorkEnd: '16:30',
       setupsPerSession: 1,
       liveDepositsPerSession: 1,
+      ratioFirstPct: 40,
+      ratioSecondPct: 60,
+      riskDistance: null,
+      openingPrice: null,
+      defaultLotSize: null,
+      propFirmModeEnabled: true,
       effectiveDateSast: today,
+      effectiveEpochMs: 0,
     },
-    pendingRules: null,
-    uninstallRequestActive: false,
-    uninstallRequestType: 'UNINSTALL',
-    uninstallTargetEpochMs: 0,
-    unlockWindowActive: false,
-    unlockWindowEndEpochMs: 0,
+    pendingTier2Items: {},
+    pendingSessionTimes: null,
+    guardControls: defaultGuardControls(),
+    fomoProtectionEnabled: false,
+    fomoPendingOff: false,
+    fomoSavedAtEpochMs: 0,
+    fomoSavedAtSast: '',
+    fomoPendingOffDateSast: '',
+    fomoPendingOffEpochMs: 0,
+    fomoPendingOffLabelSast: '',
     timeTamperDetected: false,
     timeTamperReason: '',
     events: [],
@@ -62,16 +86,36 @@ function createInitialState(nowMs: number): PersistedProtectorState {
 function loadState(): PersistedProtectorState {
   const nowMs = Date.now();
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY) || window.localStorage.getItem('the_protector_web_preview_v1');
+    const raw =
+      window.localStorage.getItem(STORAGE_KEY) ||
+      window.localStorage.getItem('the_protector_web_preview_v2') ||
+      window.localStorage.getItem('the_protector_web_preview_v1');
     if (!raw) return createInitialState(nowMs);
     const parsed = JSON.parse(raw) as Partial<PersistedProtectorState>;
     const base = createInitialState(nowMs);
+    const guards = defaultGuardControls();
+    if (parsed.guardControls) {
+      for (const k of GUARD_CONTROL_KEYS) {
+        if (parsed.guardControls[k]) {
+          guards[k] = { ...guards[k], ...parsed.guardControls[k], key: k };
+        }
+      }
+    }
     return {
       ...base,
       ...parsed,
       permissions: { ...base.permissions, ...(parsed.permissions ?? {}) },
       activeRules: { ...base.activeRules, ...(parsed.activeRules ?? {}) },
-      pendingRules: parsed.pendingRules ?? null,
+      pendingTier2Items: parsed.pendingTier2Items ?? {},
+      pendingSessionTimes: parsed.pendingSessionTimes ?? null,
+      guardControls: guards,
+      fomoProtectionEnabled: parsed.fomoProtectionEnabled ?? false,
+      fomoPendingOff: parsed.fomoPendingOff ?? false,
+      fomoSavedAtEpochMs: parsed.fomoSavedAtEpochMs ?? 0,
+      fomoSavedAtSast: parsed.fomoSavedAtSast ?? '',
+      fomoPendingOffDateSast: parsed.fomoPendingOffDateSast ?? '',
+      fomoPendingOffEpochMs: parsed.fomoPendingOffEpochMs ?? 0,
+      fomoPendingOffLabelSast: parsed.fomoPendingOffLabelSast ?? '',
       events: Array.isArray(parsed.events) ? parsed.events : [],
     };
   } catch {
@@ -92,7 +136,102 @@ function appendLog(
     category,
     message,
   };
-  return [entry, ...events].slice(0, 100);
+  return [entry, ...events].slice(0, 150);
+}
+
+function formatActiveTier2Value(key: Tier2FieldKey, rules: RulesConfig): string {
+  switch (key) {
+    case 'ratio':
+      return `${rules.ratioFirstPct}/${rules.ratioSecondPct}`;
+    case 'openingPrice':
+      return rules.openingPrice != null ? String(rules.openingPrice) : 'Not set';
+    case 'riskDistance':
+      return rules.riskDistance != null ? String(rules.riskDistance) : 'Not set';
+    case 'setupsPerSession':
+      return String(rules.setupsPerSession);
+    case 'defaultLotSize':
+      return rules.defaultLotSize != null ? String(rules.defaultLotSize) : 'Not set';
+    case 'propRiskUsd':
+      return `$${rules.propRiskUsd.toFixed(2)}`;
+    case 'countdownMinutes':
+      return `${rules.countdownMinutes} min`;
+    case 'liveDepositsPerSession':
+      return String(rules.liveDepositsPerSession);
+    case 'propFirmModeEnabled':
+      return rules.propFirmModeEnabled ? 'ON' : 'OFF';
+  }
+}
+
+function getTier2Label(key: Tier2FieldKey): string {
+  switch (key) {
+    case 'ratio':
+      return 'Ratio (Split)';
+    case 'openingPrice':
+      return 'Opening Price';
+    case 'riskDistance':
+      return 'Entry Zone Distance';
+    case 'setupsPerSession':
+      return 'Max Trades / Setups per Session';
+    case 'defaultLotSize':
+      return 'Lot Size Rule';
+    case 'propRiskUsd':
+      return 'Risk / SL Threshold';
+    case 'countdownMinutes':
+      return 'SL Countdown Timer';
+    case 'liveDepositsPerSession':
+      return 'Live Deposits per Session';
+    case 'propFirmModeEnabled':
+      return 'Prop Firm Mode';
+  }
+}
+
+function getTier2Category(key: Tier2FieldKey): EventLogEntry['category'] {
+  return key === 'ratio' || key === 'openingPrice' || key === 'riskDistance' || key === 'setupsPerSession'
+    ? 'FOMO'
+    : 'TIER 2';
+}
+
+function formatRawTier2Value(key: Tier2FieldKey, value: number | boolean | null): string {
+  if (key === 'ratio') {
+    const first = typeof value === 'number' ? Math.max(0, Math.min(100, Math.round(value))) : 40;
+    return `${first}/${100 - first}`;
+  }
+  if (key === 'propFirmModeEnabled') {
+    return value ? 'ON' : 'OFF';
+  }
+  if (key === 'propRiskUsd') {
+    return `$${Number(value ?? 20).toFixed(2)}`;
+  }
+  if (key === 'countdownMinutes') {
+    return `${Number(value ?? 2)} min`;
+  }
+  if (value === null || value === undefined) return 'Not set';
+  return String(value);
+}
+
+function applyTier2ItemToRules(rules: RulesConfig, item: PendingTier2Item): RulesConfig {
+  switch (item.key) {
+    case 'ratio': {
+      const first = typeof item.value === 'number' ? Math.max(0, Math.min(100, Math.round(item.value))) : rules.ratioFirstPct;
+      return { ...rules, ratioFirstPct: first, ratioSecondPct: 100 - first };
+    }
+    case 'openingPrice':
+      return { ...rules, openingPrice: typeof item.value === 'number' ? item.value : null };
+    case 'riskDistance':
+      return { ...rules, riskDistance: typeof item.value === 'number' ? item.value : null };
+    case 'setupsPerSession':
+      return { ...rules, setupsPerSession: typeof item.value === 'number' ? Math.max(1, Math.min(10, Math.round(item.value))) : rules.setupsPerSession };
+    case 'defaultLotSize':
+      return { ...rules, defaultLotSize: typeof item.value === 'number' && item.value > 0 ? item.value : null };
+    case 'propRiskUsd':
+      return { ...rules, propRiskUsd: typeof item.value === 'number' ? Math.max(1, item.value) : rules.propRiskUsd };
+    case 'countdownMinutes':
+      return { ...rules, countdownMinutes: typeof item.value === 'number' ? Math.max(1, Math.min(60, Math.round(item.value))) : rules.countdownMinutes };
+    case 'liveDepositsPerSession':
+      return { ...rules, liveDepositsPerSession: typeof item.value === 'number' ? Math.max(1, Math.min(10, Math.round(item.value))) : rules.liveDepositsPerSession };
+    case 'propFirmModeEnabled':
+      return { ...rules, propFirmModeEnabled: Boolean(item.value) };
+  }
 }
 
 export function useProtectorStore() {
@@ -148,12 +287,10 @@ export function useProtectorStore() {
     return false;
   }, []);
 
-  // Initial network UTC sync
   useEffect(() => {
     syncNetworkUtc();
   }, [syncNetworkUtc]);
 
-  // Persist to localStorage
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -162,7 +299,7 @@ export function useProtectorStore() {
     }
   }, [state]);
 
-  // 1-second monotonic tick: ignores manual clock jumps, expires 5m window, promotes tomorrow rules
+  // 1-second monotonic tick: auto-applies ALL pending Tier 1 (exact Save+24h) and Tier 2 (next London start) changes
   useEffect(() => {
     const id = window.setInterval(() => {
       const monoNow = getMonotonicNow();
@@ -186,25 +323,152 @@ export function useProtectorStore() {
           changed = true;
         }
 
-        if (next.unlockWindowActive && monoNow >= next.unlockWindowEndEpochMs) {
+        // 1. Auto-apply Tier 1 Session Times EXACTLY 24h after Save (no return/confirm required)
+        if (next.pendingSessionTimes && monoNow >= next.pendingSessionTimes.appliesAtEpochMs) {
+          const ps = next.pendingSessionTimes;
+          const oldStr = `London ${next.activeRules.londonStart}-${next.activeRules.londonEnd}, NY ${next.activeRules.newYorkStart}-${next.activeRules.newYorkEnd}`;
+          const newStr = `London ${ps.londonStart}-${ps.londonEnd}, NY ${ps.newYorkStart}-${ps.newYorkEnd}`;
           next = {
             ...next,
-            unlockWindowActive: false,
-            unlockWindowEndEpochMs: 0,
-            events: appendLog(next.events, 'SECURITY', '5-minute unlock window expired — protection re-locked', monoNow),
+            activeRules: {
+              ...next.activeRules,
+              londonStart: ps.londonStart,
+              londonEnd: ps.londonEnd,
+              newYorkStart: ps.newYorkStart,
+              newYorkEnd: ps.newYorkEnd,
+            },
+            pendingSessionTimes: null,
+            events: appendLog(
+              next.events,
+              'TIER 1',
+              `ACTIVATED Session Times | Old: ${oldStr} | New: ${newStr} | Saved: ${ps.savedAtSast} | Scheduled: ${ps.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+              monoNow
+            ),
           };
           changed = true;
         }
 
-        const today = getTodayDateSast(monoNow);
-        if (next.pendingRules && next.pendingRules.effectiveDateSast && today >= next.pendingRules.effectiveDateSast) {
+        // 2. Auto-apply Tier 1 Guard Protections EXACTLY 24h after Save (no return/confirm required)
+        let updatedGuards = next.guardControls;
+        let guardsChanged = false;
+        let nextTamper = next.timeTamperDetected;
+        let nextTamperReason = next.timeTamperReason;
+        let nextEvents = next.events;
+
+        for (const key of GUARD_CONTROL_KEYS) {
+          const ctrl = next.guardControls[key];
+          if (ctrl.pendingOff && ctrl.appliesAtEpochMs > 0 && monoNow >= ctrl.appliesAtEpochMs) {
+            if (!guardsChanged) {
+              updatedGuards = { ...next.guardControls };
+              guardsChanged = true;
+            }
+            if (key === 'TIME_CHANGE') {
+              updatedGuards[key] = {
+                ...ctrl,
+                active: true,
+                pendingOff: false,
+                savedAtEpochMs: 0,
+                savedAtSast: '',
+                appliesAtEpochMs: 0,
+                appliesLabelSast: '',
+              };
+              nextTamper = false;
+              nextTamperReason = '';
+              nextEvents = appendLog(
+                nextEvents,
+                'TIER 1',
+                `ACTIVATED ${BYPASS_REQUEST_META[key].label} | Old: LOCKED | New: CLEARED | Saved: ${ctrl.savedAtSast} | Scheduled: ${ctrl.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+                monoNow
+              );
+            } else {
+              updatedGuards[key] = {
+                ...ctrl,
+                active: false,
+                pendingOff: false,
+                savedAtEpochMs: 0,
+                savedAtSast: '',
+                appliesAtEpochMs: 0,
+                appliesLabelSast: '',
+              };
+              nextEvents = appendLog(
+                nextEvents,
+                'TIER 1',
+                `ACTIVATED ${BYPASS_REQUEST_META[key].label} | Old: ON | New: OFF | Saved: ${ctrl.savedAtSast} | Scheduled: ${ctrl.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+                monoNow
+              );
+            }
+          }
+        }
+        if (guardsChanged) {
           next = {
             ...next,
-            activeRules: { ...next.pendingRules },
-            pendingRules: null,
-            events: appendLog(next.events, 'RULES', `Pending rules became active for ${today} SAST`, monoNow),
+            guardControls: updatedGuards,
+            timeTamperDetected: nextTamper,
+            timeTamperReason: nextTamperReason,
+            events: nextEvents,
           };
           changed = true;
+        }
+
+        // 3. Auto-apply Tier 2 items strictly at next London start (never NY, never mid-session)
+        const evalNow = evaluateSastSession(monoNow, next.activeRules);
+        const safeToPromote = evalNow.sessionType === 'CLOSED' || next.accountMode === 'NONE';
+        if (safeToPromote) {
+          const keys = Object.keys(next.pendingTier2Items) as Tier2FieldKey[];
+          let rulesNext = next.activeRules;
+          let pendingNext = next.pendingTier2Items;
+          let tier2Changed = false;
+          let eventsT2 = next.events;
+
+          for (const k of keys) {
+            const item = next.pendingTier2Items[k];
+            if (!item) continue;
+            if (monoNow >= item.appliesAtEpochMs) {
+              if (!tier2Changed) {
+                pendingNext = { ...next.pendingTier2Items };
+                tier2Changed = true;
+              }
+              const oldVal = formatActiveTier2Value(k, rulesNext);
+              rulesNext = applyTier2ItemToRules(rulesNext, item);
+              delete pendingNext[k];
+              eventsT2 = appendLog(
+                eventsT2,
+                getTier2Category(k),
+                `ACTIVATED ${item.label} | Old: ${oldVal} | New: ${item.displayValue} | Saved: ${item.savedAtSast} | Scheduled: ${item.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+                monoNow
+              );
+            }
+          }
+          if (tier2Changed) {
+            next = {
+              ...next,
+              activeRules: rulesNext,
+              pendingTier2Items: pendingNext,
+              events: eventsT2,
+            };
+            changed = true;
+          }
+
+          // 4. Auto-apply pending FOMO OFF at next London start
+          if (next.fomoPendingOff && next.fomoPendingOffEpochMs > 0 && monoNow >= next.fomoPendingOffEpochMs) {
+            next = {
+              ...next,
+              fomoProtectionEnabled: false,
+              fomoPendingOff: false,
+              fomoSavedAtEpochMs: 0,
+              fomoSavedAtSast: '',
+              fomoPendingOffDateSast: '',
+              fomoPendingOffEpochMs: 0,
+              fomoPendingOffLabelSast: '',
+              events: appendLog(
+                next.events,
+                'FOMO',
+                `ACTIVATED FOMO Protection | Old: ON | New: OFF | Saved: ${next.fomoSavedAtSast || 'unknown'} | Scheduled: ${next.fomoPendingOffLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+                monoNow
+              ),
+            };
+            changed = true;
+          }
         }
 
         return changed ? next : prev;
@@ -221,10 +485,17 @@ export function useProtectorStore() {
       setState((prev) => ({
         ...prev,
         sessionKey: sessionEval.sessionKey,
-        accountMode: 'NONE',
+        accountMode: prev.activeRules.propFirmModeEnabled ? 'NONE' : 'LIVE_ACCOUNT',
+      }));
+    } else if (!state.activeRules.propFirmModeEnabled && state.accountMode === 'NONE') {
+      setState((prev) => ({
+        ...prev,
+        sessionKey: sessionEval.sessionKey,
+        accountMode: 'LIVE_ACCOUNT',
+        events: appendLog(prev.events, 'MODE', 'Prop Firm mode OFF — session locked to LIVE ACCOUNT', getMonotonicNow()),
       }));
     }
-  }, [sessionEval.sessionKey, sessionEval.sessionType, state.sessionKey]);
+  }, [sessionEval.sessionKey, sessionEval.sessionType, state.sessionKey, state.activeRules.propFirmModeEnabled, state.accountMode, getMonotonicNow]);
 
   const togglePermission = useCallback(
     (key: keyof PermissionChecklist, label: string) => {
@@ -275,34 +546,163 @@ export function useProtectorStore() {
     [getMonotonicNow, sessionEval.sessionKey, sessionEval.sessionLabel]
   );
 
-  const savePendingRules = useCallback(
-    (rules: Omit<RulesConfig, 'effectiveDateSast'>) => {
+  // ---- FOMO PROTECTION TOGGLE (ON immediate, OFF pending next London) ----
+  const setFomoProtection = useCallback(
+    (turnOn: boolean): { ok: boolean; message: string } => {
       const current = getMonotonicNow();
-      const tomorrow = getTomorrowDateSast(current);
-      setState((prev) => ({
-        ...prev,
-        pendingRules: { ...rules, effectiveDateSast: tomorrow },
-        events: appendLog(prev.events, 'RULES', `Saved pending rules (Pending - Applies Tomorrow: ${tomorrow} SAST)`, current),
-      }));
-      return tomorrow;
-    },
-    [getMonotonicNow]
-  );
-
-  const startAntiBypassRequest = useCallback(
-    (type: BypassRequestType) => {
-      const current = getMonotonicNow();
-      setState((prev) => {
-        if (prev.uninstallRequestActive || prev.unlockWindowActive) return prev;
-        return {
+      const savedSast = formatDateTimeSast(current);
+      const londonLabel = state.activeRules.londonStart || '08:50';
+      if (turnOn) {
+        setState((prev) => ({
           ...prev,
-          uninstallRequestActive: true,
-          uninstallRequestType: type,
-          uninstallTargetEpochMs: current + UNINSTALL_COOLDOWN_MS,
+          fomoProtectionEnabled: true,
+          fomoPendingOff: false,
+          fomoSavedAtEpochMs: 0,
+          fomoSavedAtSast: '',
+          fomoPendingOffDateSast: '',
+          fomoPendingOffEpochMs: 0,
+          fomoPendingOffLabelSast: '',
           events: appendLog(
             prev.events,
-            'ANTI_BYPASS',
-            `24h request started for ${BYPASS_REQUEST_META[type].label} — protection stays active & Settings blocked`,
+            'FOMO',
+            prev.fomoPendingOff
+              ? `CANCELLED Pending FOMO Protection OFF | Active stays: ON | Cancelled at: ${savedSast}`
+              : `ACTIVATED FOMO Protection | Old: OFF | New: ON (immediate) | Saved: ${savedSast} | Activated: ${savedSast}`,
+            current
+          ),
+        }));
+        return { ok: true, message: 'FOMO Protection is ON immediately.' };
+      }
+
+      const { effectiveDateSast, effectiveEpochMs } = getNextLondonEffective(current, londonLabel);
+      const appliesLabel = `${effectiveDateSast} ${londonLabel} SAST`;
+      setState((prev) => {
+        if (!prev.fomoProtectionEnabled) return prev;
+        const restarted = prev.fomoPendingOff;
+        return {
+          ...prev,
+          fomoPendingOff: true,
+          fomoSavedAtEpochMs: current,
+          fomoSavedAtSast: savedSast,
+          fomoPendingOffDateSast: effectiveDateSast,
+          fomoPendingOffEpochMs: effectiveEpochMs,
+          fomoPendingOffLabelSast: appliesLabel,
+          events: appendLog(
+            prev.events,
+            'FOMO',
+            `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} FOMO Protection | Old: ON | New: OFF | Saved: ${savedSast} | Applies: ${appliesLabel}`,
+            current
+          ),
+        };
+      });
+      return { ok: true, message: `Pending: OFF | Applies: ${appliesLabel}` };
+    },
+    [getMonotonicNow, state.activeRules.londonStart]
+  );
+
+  const cancelPendingFomoOff = useCallback(() => {
+    const current = getMonotonicNow();
+    const cancelledSast = formatDateTimeSast(current);
+    setState((prev) => {
+      if (!prev.fomoPendingOff) return prev;
+      return {
+        ...prev,
+        fomoPendingOff: false,
+        fomoSavedAtEpochMs: 0,
+        fomoSavedAtSast: '',
+        fomoPendingOffDateSast: '',
+        fomoPendingOffEpochMs: 0,
+        fomoPendingOffLabelSast: '',
+        events: appendLog(
+          prev.events,
+          'FOMO',
+          `CANCELLED Pending FOMO Protection | Active stays: ON | Cancelled Pending: OFF (was ${prev.fomoPendingOffLabelSast}) | At: ${cancelledSast}`,
+          current
+        ),
+      };
+    });
+  }, [getMonotonicNow]);
+
+  // ---- TIER 2 PER-SETTING SAVE / RESTART / CANCEL ----
+  const saveTier2Setting = useCallback(
+    (key: Tier2FieldKey, value: number | boolean | null): { ok: boolean; message: string } => {
+      const current = getMonotonicNow();
+      const savedSast = formatDateTimeSast(current);
+      const { effectiveDateSast, effectiveEpochMs, londonLabel } = getNextLondonEffective(
+        current,
+        state.activeRules.londonStart || '08:50'
+      );
+      const appliesLabel = `${effectiveDateSast} ${londonLabel} SAST`;
+      const displayValue = formatRawTier2Value(key, value);
+      const label = getTier2Label(key);
+
+      setState((prev) => {
+        const oldActive = formatActiveTier2Value(key, prev.activeRules);
+        const alreadyPending = prev.pendingTier2Items[key];
+        const updatedPending = { ...prev.pendingTier2Items };
+
+        // If saving same value as currently Active, clear pending and keep Active
+        if (displayValue === oldActive) {
+          if (!alreadyPending) return prev;
+          delete updatedPending[key];
+          return {
+            ...prev,
+            pendingTier2Items: updatedPending,
+            events: appendLog(
+              prev.events,
+              getTier2Category(key),
+              `CANCELLED Pending ${label} (matches Active ${oldActive}) | Cancelled at: ${savedSast}`,
+              current
+            ),
+          };
+        }
+
+        const item: PendingTier2Item = {
+          key,
+          label,
+          displayValue,
+          value,
+          savedAtEpochMs: current,
+          savedAtSast: savedSast,
+          appliesAtEpochMs: effectiveEpochMs,
+          appliesDateSast: effectiveDateSast,
+          appliesLabelSast: appliesLabel,
+        };
+        updatedPending[key] = item;
+        return {
+          ...prev,
+          pendingTier2Items: updatedPending,
+          events: appendLog(
+            prev.events,
+            getTier2Category(key),
+            `${alreadyPending ? 'PENDING RESTARTED' : 'PENDING SAVED'} ${label} | Old: ${oldActive} | New: ${displayValue} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
+            current
+          ),
+        };
+      });
+
+      return { ok: true, message: `${label} saved — Pending: ${displayValue} | Applies: ${appliesLabel}` };
+    },
+    [getMonotonicNow, state.activeRules.londonStart]
+  );
+
+  const cancelPendingTier2Setting = useCallback(
+    (key: Tier2FieldKey) => {
+      const current = getMonotonicNow();
+      const cancelledSast = formatDateTimeSast(current);
+      setState((prev) => {
+        const item = prev.pendingTier2Items[key];
+        if (!item) return prev;
+        const oldActive = formatActiveTier2Value(key, prev.activeRules);
+        const updatedPending = { ...prev.pendingTier2Items };
+        delete updatedPending[key];
+        return {
+          ...prev,
+          pendingTier2Items: updatedPending,
+          events: appendLog(
+            prev.events,
+            getTier2Category(key),
+            `CANCELLED Pending ${item.label} | Active stays: ${oldActive} | Cancelled Pending: ${item.displayValue} (was ${item.appliesLabelSast}) | At: ${cancelledSast}`,
             current
           ),
         };
@@ -311,103 +711,215 @@ export function useProtectorStore() {
     [getMonotonicNow]
   );
 
-  const confirmSecondStepAndOpen5MinWindow = useCallback(
-    (typedText: string): { ok: boolean; message: string } => {
+  // ---- TIER 1 SESSION TIMES (ALWAYS EDITABLE, AUTO-APPLIES EXACTLY 24H AFTER SAVE) ----
+  const saveSessionTimes = useCallback(
+    (payload: {
+      londonStart: string;
+      londonEnd: string;
+      newYorkStart: string;
+      newYorkEnd: string;
+    }): { ok: boolean; message: string } => {
       const current = getMonotonicNow();
-      if (!state.uninstallRequestActive) {
-        return { ok: false, message: 'No active 24-hour request.' };
-      }
-      const remSec = Math.max(0, Math.ceil((state.uninstallTargetEpochMs - current) / 1000));
-      if (remSec > 0) {
-        return { ok: false, message: `24-hour countdown not finished (${formatCountdown(remSec)} left).` };
-      }
-      const expected = BYPASS_REQUEST_META[state.uninstallRequestType].requiredKeyword;
-      if (typedText.trim() !== expected) {
-        setState((prev) => ({
+      const savedSast = formatDateTimeSast(current);
+      const appliesAt = current + TIER1_DELAY_MS;
+      const appliesLabel = formatDateTimeSast(appliesAt);
+
+      const ls = payload.londonStart.trim();
+      const le = payload.londonEnd.trim();
+      const ns = payload.newYorkStart.trim();
+      const ne = payload.newYorkEnd.trim();
+
+      setState((prev) => {
+        const a = prev.activeRules;
+        const oldStr = `London ${a.londonStart}-${a.londonEnd}, NY ${a.newYorkStart}-${a.newYorkEnd}`;
+        const newStr = `London ${ls}-${le}, NY ${ns}-${ne}`;
+
+        if (ls === a.londonStart && le === a.londonEnd && ns === a.newYorkStart && ne === a.newYorkEnd) {
+          if (!prev.pendingSessionTimes) return prev;
+          return {
+            ...prev,
+            pendingSessionTimes: null,
+            events: appendLog(
+              prev.events,
+              'TIER 1',
+              `CANCELLED Pending Session Times (matches Active: ${oldStr}) | At: ${savedSast}`,
+              current
+            ),
+          };
+        }
+
+        const restarted = Boolean(prev.pendingSessionTimes);
+        const pending: PendingSessionTimes = {
+          londonStart: ls,
+          londonEnd: le,
+          newYorkStart: ns,
+          newYorkEnd: ne,
+          savedAtEpochMs: current,
+          savedAtSast: savedSast,
+          appliesAtEpochMs: appliesAt,
+          appliesLabelSast: appliesLabel,
+        };
+        return {
           ...prev,
+          pendingSessionTimes: pending,
           events: appendLog(
             prev.events,
-            'TAMPER',
-            `Incorrect second confirmation entered for ${BYPASS_REQUEST_META[prev.uninstallRequestType].label}`,
+            'TIER 1',
+            `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} Session Times | Old: ${oldStr} | New: ${newStr} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
             current
           ),
-        }));
-        return { ok: false, message: `Type ${expected} exactly in capital letters to unlock the 5-minute window.` };
-      }
+        };
+      });
 
-      setState((prev) => ({
-        ...prev,
-        uninstallRequestActive: false,
-        uninstallTargetEpochMs: 0,
-        unlockWindowActive: true,
-        unlockWindowEndEpochMs: current + UNLOCK_WINDOW_MS,
-        events: appendLog(
-          prev.events,
-          'SECURITY',
-          `Second confirmation (${expected}) accepted — 5-minute window opened`,
-          current
-        ),
-      }));
-      return { ok: true, message: '5-minute window active. Protection re-locks automatically when timer hits 0:00.' };
+      return { ok: true, message: `Pending Session Times saved — Applies automatically: ${appliesLabel}` };
     },
-    [getMonotonicNow, state.uninstallRequestActive, state.uninstallRequestType, state.uninstallTargetEpochMs]
+    [getMonotonicNow]
   );
 
-  const clearTamperFlagDuringUnlockWindow = useCallback(() => {
+  const cancelPendingSessionTimes = useCallback(() => {
     const current = getMonotonicNow();
+    const cancelledSast = formatDateTimeSast(current);
     setState((prev) => {
-      if (!prev.unlockWindowActive) return prev;
+      const ps = prev.pendingSessionTimes;
+      if (!ps) return prev;
+      const a = prev.activeRules;
       return {
         ...prev,
-        timeTamperDetected: false,
-        timeTamperReason: '',
-        events: appendLog(prev.events, 'SECURITY', 'Time-tamper lock cleared during authorized 5-minute window', current),
+        pendingSessionTimes: null,
+        events: appendLog(
+          prev.events,
+          'TIER 1',
+          `CANCELLED Pending Session Times | Active stays: London ${a.londonStart}-${a.londonEnd}, NY ${a.newYorkStart}-${a.newYorkEnd} | Cancelled Pending: London ${ps.londonStart}-${ps.londonEnd}, NY ${ps.newYorkStart}-${ps.newYorkEnd} | At: ${cancelledSast}`,
+          current
+        ),
       };
     });
   }, [getMonotonicNow]);
 
-  const cancelAntiBypass = useCallback(() => {
-    const current = getMonotonicNow();
-    setState((prev) => ({
-      ...prev,
-      uninstallRequestActive: false,
-      uninstallTargetEpochMs: 0,
-      unlockWindowActive: false,
-      unlockWindowEndEpochMs: 0,
-      events: appendLog(prev.events, 'SECURITY', 'Anti-bypass request / 5m window cancelled — full protection active', current),
-    }));
-  }, [getMonotonicNow]);
+  // ---- TIER 1 GUARD PROTECTIONS (DIRECT SAVE -> AUTO-APPLY 24H AFTER SAVE, ON IMMEDIATE) ----
+  const saveGuardProtection = useCallback(
+    (key: GuardControlKey, turnOn: boolean): { ok: boolean; message: string } => {
+      const current = getMonotonicNow();
+      const savedSast = formatDateTimeSast(current);
+      const label = BYPASS_REQUEST_META[key].label;
+
+      if (turnOn) {
+        setState((prev) => {
+          const ctrl = prev.guardControls[key];
+          if (ctrl.active && !ctrl.pendingOff) return prev;
+          return {
+            ...prev,
+            guardControls: {
+              ...prev.guardControls,
+              [key]: {
+                key,
+                active: true,
+                pendingOff: false,
+                savedAtEpochMs: 0,
+                savedAtSast: '',
+                appliesAtEpochMs: 0,
+                appliesLabelSast: '',
+              },
+            },
+            events: appendLog(
+              prev.events,
+              'TIER 1',
+              ctrl.pendingOff
+                ? `CANCELLED Pending ${label} OFF | Active stays: ON | At: ${savedSast}`
+                : `ACTIVATED ${label} | Old: OFF | New: ON (immediate) | Saved: ${savedSast} | Activated: ${savedSast}`,
+              current
+            ),
+          };
+        });
+        return { ok: true, message: `${label} is ON immediately.` };
+      }
+
+      const appliesAt = current + TIER1_DELAY_MS;
+      const appliesLabel = formatDateTimeSast(appliesAt);
+      setState((prev) => {
+        const ctrl = prev.guardControls[key];
+        if (!ctrl.active && key !== 'TIME_CHANGE') return prev;
+        const restarted = ctrl.pendingOff;
+        return {
+          ...prev,
+          guardControls: {
+            ...prev.guardControls,
+            [key]: {
+              ...ctrl,
+              pendingOff: true,
+              savedAtEpochMs: current,
+              savedAtSast: savedSast,
+              appliesAtEpochMs: appliesAt,
+              appliesLabelSast: appliesLabel,
+            },
+          },
+          events: appendLog(
+            prev.events,
+            'TIER 1',
+            `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} ${label} | Old: ${key === 'TIME_CHANGE' ? 'LOCKED' : 'ON'} | New: ${key === 'TIME_CHANGE' ? 'CLEARED' : 'OFF'} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
+            current
+          ),
+        };
+      });
+      return { ok: true, message: `Pending: ${key === 'TIME_CHANGE' ? 'CLEARED' : 'OFF'} | Applies automatically: ${appliesLabel}` };
+    },
+    [getMonotonicNow]
+  );
+
+  const cancelPendingGuardProtection = useCallback(
+    (key: GuardControlKey) => {
+      const current = getMonotonicNow();
+      const cancelledSast = formatDateTimeSast(current);
+      const label = BYPASS_REQUEST_META[key].label;
+      setState((prev) => {
+        const ctrl = prev.guardControls[key];
+        if (!ctrl.pendingOff) return prev;
+        return {
+          ...prev,
+          guardControls: {
+            ...prev.guardControls,
+            [key]: {
+              ...ctrl,
+              pendingOff: false,
+              savedAtEpochMs: 0,
+              savedAtSast: '',
+              appliesAtEpochMs: 0,
+              appliesLabelSast: '',
+            },
+          },
+          events: appendLog(
+            prev.events,
+            'TIER 1',
+            `CANCELLED Pending ${label} | Active stays: ${key === 'TIME_CHANGE' ? 'LOCKED' : 'ON'} | Cancelled was: ${ctrl.appliesLabelSast} | At: ${cancelledSast}`,
+            current
+          ),
+        };
+      });
+    },
+    [getMonotonicNow]
+  );
 
   const requiredReady =
     state.permissions.accessibilityEnabled && state.permissions.overlayGranted;
 
-  const uninstallRemainingSeconds = state.uninstallRequestActive
-    ? Math.max(0, Math.ceil((state.uninstallTargetEpochMs - trustedNowMs) / 1000))
-    : 0;
-
-  const awaitSecondConfirmation = state.uninstallRequestActive && uninstallRemainingSeconds <= 0;
-
-  const windowRemainingSeconds = state.unlockWindowActive
-    ? Math.max(0, Math.ceil((state.unlockWindowEndEpochMs - trustedNowMs) / 1000))
-    : 0;
-
   return {
     state,
+    trustedNowMs,
     sessionEval,
     networkSynced,
     networkSource,
     requiredReady,
-    uninstallRemainingSeconds,
-    awaitSecondConfirmation,
-    windowRemainingSeconds,
     togglePermission,
     startProtection,
     chooseAccountMode,
-    savePendingRules,
+    setFomoProtection,
+    cancelPendingFomoOff,
+    saveTier2Setting,
+    cancelPendingTier2Setting,
+    saveSessionTimes,
+    cancelPendingSessionTimes,
+    saveGuardProtection,
+    cancelPendingGuardProtection,
     syncNetworkUtc,
-    startAntiBypassRequest,
-    confirmSecondStepAndOpen5MinWindow,
-    clearTamperFlagDuringUnlockWindow,
-    cancelAntiBypass,
   };
 }

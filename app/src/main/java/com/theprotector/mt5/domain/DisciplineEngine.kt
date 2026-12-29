@@ -153,7 +153,7 @@ object DisciplineEngine {
                 logs.add("TRADE" to "New open position detected (session count: $updatedSessionSetups)")
 
                 // Prop Firm: opening a 2nd position in same session immediately locks MT5
-                if (mode == AccountMode.PROP_FIRM && updatedSessionSetups > rules.setupsPerSession) {
+                if (rules.propFirmModeEnabled && mode == AccountMode.PROP_FIRM && updatedSessionSetups > rules.setupsPerSession) {
                     val (untilMs, untilLabel) = SessionClock.nextSessionFromSpecific(
                         sessionEval.currentEpochMs,
                         sessionEval.sessionType,
@@ -241,7 +241,7 @@ object DisciplineEngine {
             if (tradeJustClosed) {
                 logs.add("TRADE" to "Open position closed (confirmed on MT5 Trade tab)")
                 val shouldFullLockOnClose = !state.isSessionLocked && (
-                    mode == AccountMode.PROP_FIRM ||
+                    (rules.propFirmModeEnabled && mode == AccountMode.PROP_FIRM) ||
                         state.isMonitorLockActive ||
                         sessionEval.sessionType == SessionType.CLOSED
                     )
@@ -370,6 +370,15 @@ object DisciplineEngine {
             logs.add("MONITOR" to "Session ended with open trade -> Entered Monitor Lock Mode")
         }
 
+        // If Prop Firm mode is turned OFF in active rules, auto-route open session to LIVE ACCOUNT
+        if (sessionEval.sessionType != SessionType.CLOSED &&
+            !rules.propFirmModeEnabled &&
+            state.accountMode == AccountMode.NONE.name
+        ) {
+            state = state.copy(accountMode = AccountMode.LIVE_ACCOUNT.name)
+            logs.add("MODE" to "Prop Firm mode OFF — session locked to LIVE ACCOUNT")
+        }
+
         state = state.copy(updatedAtEpochMs = sessionEval.currentEpochMs)
 
         // 7. Determine exact overlay to show over MT5
@@ -488,7 +497,8 @@ object DisciplineEngine {
         }
 
         // Prop Firm mode: block opening a 2nd trade on the New Order screen
-        if (mode == AccountMode.PROP_FIRM &&
+        if (rules.propFirmModeEnabled &&
+            mode == AccountMode.PROP_FIRM &&
             state.setupsUsedSession >= rules.setupsPerSession &&
             snapshot.isNewOrderScreenDetected
         ) {

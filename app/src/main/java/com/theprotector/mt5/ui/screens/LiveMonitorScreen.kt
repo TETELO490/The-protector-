@@ -106,7 +106,18 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
             }
         }
 
-        Text("OPEN POSITIONS", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("OPEN POSITIONS", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Trigger threshold -$${String.format("%.2f", state.activeRules.propRiskUsd)}",
+                color = EmberAmber,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
 
         if (!snap.isTradeTabDetected || snap.positions.isEmpty()) {
             Card(
@@ -168,6 +179,43 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                         )
                     }
                 }
+            }
+        }
+
+        // Automatic Discipline Rules summary matching preview
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, BorderSubtle)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "AUTOMATIC DISCIPLINE RULES ENFORCED ON ANDROID",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "• Prop Firm: blocks a 2nd setup and locks MT5/MT4 until next session after trade closes.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    "• Live Account: 1 deposit per session; locks on 2nd deposit or blown account.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    "• -$${String.format("%.0f", state.activeRules.propRiskUsd)} rule: triggers vibration, sound, and a non-cancellable ${state.activeRules.countdownMinutes}:00 countdown banner, then enters Monitor Lock Mode if still open.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    "• Monitor Lock Mode: allows watching charts, tightening SL, and closing trades, while blocking New Order screens.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
             }
         }
     }

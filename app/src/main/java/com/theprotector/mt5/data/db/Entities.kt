@@ -4,12 +4,14 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 /**
- * Separate rows for ACTIVE (today) and PENDING (tomorrow) rules.
- * Today's ACTIVE row cannot be mutated by Settings changes made today.
+ * Separate rows for:
+ * - "ACTIVE": currently active rules (locked mid-session)
+ * - "PENDING": Tier 2 trading rule changes (apply at next London 08:50 SAST only, no 24h delay)
+ * - "PENDING_SESSION": Tier 1 session time changes (require 24h delay + CONFIRM, apply at next London 08:50 SAST)
  */
 @Entity(tableName = "rules")
 data class RulesEntity(
-    @PrimaryKey val ruleType: String, // "ACTIVE" or "PENDING"
+    @PrimaryKey val ruleType: String, // "ACTIVE", "PENDING", or "PENDING_SESSION"
     val propRiskUsd: Double,
     val countdownMinutes: Int,
     val londonStart: String,
@@ -18,7 +20,14 @@ data class RulesEntity(
     val newYorkEnd: String,
     val setupsPerSession: Int,
     val liveDepositsPerSession: Int,
+    val ratioFirstPct: Int = 40,
+    val ratioSecondPct: Int = 60,
+    val riskDistance: Double? = null,
+    val openingPrice: Double? = null,
+    val defaultLotSize: Double? = null,
+    val propFirmModeEnabled: Boolean = true,
     val effectiveDateSast: String,
+    val effectiveEpochMs: Long = 0L,
     val updatedAtEpochMs: Long
 )
 

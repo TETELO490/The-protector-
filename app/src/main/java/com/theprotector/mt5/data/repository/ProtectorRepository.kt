@@ -3,16 +3,23 @@ package com.theprotector.mt5.data.repository
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.theprotector.mt5.ProtectorApp
 import com.theprotector.mt5.data.db.EventLogEntity
 import com.theprotector.mt5.data.db.ProtectorDatabase
 import com.theprotector.mt5.data.db.RulesEntity
 import com.theprotector.mt5.data.model.AccountMode
 import com.theprotector.mt5.data.model.BypassRequestType
+import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
+import com.theprotector.mt5.data.model.GuardControlState
 import com.theprotector.mt5.data.model.Mt5Snapshot
 import com.theprotector.mt5.data.model.OverlayDecision
 import com.theprotector.mt5.data.model.OverlayType
+import com.theprotector.mt5.data.model.PendingSessionTimesState
+import com.theprotector.mt5.data.model.PendingTier2Item
 import com.theprotector.mt5.data.model.ProtectorUiState
 import com.theprotector.mt5.data.model.RulesConfig
+import com.theprotector.mt5.data.model.SessionType
+import com.theprotector.mt5.data.model.Tier2FieldKey
 import com.theprotector.mt5.data.model.TimeIntegrityState
 import com.theprotector.mt5.data.model.UNKNOWN_MT5_TEXT
 import com.theprotector.mt5.data.model.UninstallLockState
@@ -65,24 +72,25 @@ class ProtectorRepository(private val context: Context) {
     private var lastNetworkSyncAttemptElapsedMs: Long = 0L
 
     companion object {
-        const val UNINSTALL_COOLDOWN_MS = 24L * 60L * 60L * 1000L // 24 hours
-        const val UNLOCK_WINDOW_MS = 5L * 60L * 1000L // 5 minutes ONLY after typed confirmation
-        const val NETWORK_SYNC_INTERVAL_MS = 10L * 60L * 1000L // re-sync UTC every 10 minutes
+        const val TIER1_DELAY_MS = 24L * 60L * 60L * 1000L // Exact 24h after Save
+        const val NETWORK_SYNC_INTERVAL_MS = 10L * 60L * 1000L
     }
 
     suspend fun initialize() = mutex.withLock {
         syncNetworkTimeIfNeededLocked(force = true)
         val anchor = dataStore.getAnchor()
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
         val trustedMs = computeAndRecordClockAnchor(
             nowWall = System.currentTimeMillis(),
-            nowElapsed = SessionClock.elapsedRealtime(),
-            bootCount = SessionClock.getBootCount(context),
+            nowElapsed = nowElapsed,
+            bootCount = bootCount,
             anchor = anchor
         )
         val todaySast = SessionClock.todayDateSast(trustedMs)
 
         ensureDefaultActiveRules(todaySast, trustedMs)
-        promotePendingRulesIfDue(todaySast, trustedMs)
+        promoteDueChangesLocked(trustedMs, nowElapsed, bootCount)
 
         val activeRules = loadActiveRules()
         val sessionEval = SessionClock.evaluateSession(trustedMs, activeRules)
@@ -113,7 +121,7 @@ class ProtectorRepository(private val context: Context) {
     suspend fun onProtectedSettingsPageDetected(reason: String) = mutex.withLock {
         if (blockedSettingsReason != reason) {
             blockedSettingsReason = reason
-            logEvent("ANTI_BYPASS", "Blocked Settings page: $reason", System.currentTimeMillis())
+            logEvent("ANTI_BYPASS", "Detected Settings page: $reason", System.currentTimeMillis())
         }
         evaluateLocked(null, null, null)
     }
@@ -132,9 +140,23 @@ class ProtectorRepository(private val context: Context) {
         }
     }
 
+    suspend fun forceClearAllOverlaysForExpiredLicense() = mutex.withLock {
+        latestSnapshot = latestSnapshot.copy(isMt5Foreground = false)
+        blockedSettingsReason = null
+        mainHandler.post {
+            overlayController.removeOverlay()
+        }
+        val current = _uiState.value
+        if (current.overlayDecision.type != OverlayType.NONE) {
+            _uiState.value = current.copy(overlayDecision = OverlayDecision(type = OverlayType.NONE))
+        }
+    }
+
     suspend fun onAccessibilityStateChanged(enabled: Boolean) = mutex.withLock {
         val anchor = dataStore.getAnchor()
-        if (!enabled && anchor.protectionStarted) {
+        val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson)
+        val disableProtActive = guards[BypassRequestType.DISABLE_ACCESSIBILITY]?.active ?: true
+        if (!enabled && anchor.protectionStarted && disableProtActive) {
             AlertNotifier.showAccessibilityOffNotification(context)
             logEvent(
                 category = "TAMPER",
@@ -146,7 +168,7 @@ class ProtectorRepository(private val context: Context) {
             if (!anchor.accessibilityWasEnabled) {
                 logEvent(
                     category = "SYSTEM",
-                    message = "Accessibility Service connected and watching MT5 + Settings",
+                    message = "Accessibility Service connected and watching MT5/MT4 + Settings",
                     epochMs = System.currentTimeMillis()
                 )
             }
@@ -211,87 +233,326 @@ class ProtectorRepository(private val context: Context) {
         evaluateLocked(null, null, null)
     }
 
-    suspend fun savePendingRulesForTomorrow(newRules: RulesConfig): String = mutex.withLock {
+    // ---- FOMO PROTECTION TOGGLE (ON immediate; OFF auto-applies next London start) ----
+    suspend fun setFomoProtection(turnOn: Boolean): Pair<Boolean, String> = mutex.withLock {
         val anchor = dataStore.getAnchor()
         val nowElapsed = SessionClock.elapsedRealtime()
         val bootCount = SessionClock.getBootCount(context)
-        val trustedMs = SessionClock.computeTrustedEpochMs(
-            System.currentTimeMillis(),
-            nowElapsed,
-            bootCount,
-            anchor.trustedWallClockMs,
-            anchor.trustedElapsedRealtimeMs,
-            anchor.trustedBootCount,
-            anchor.tamperDetected
-        )
-        val tomorrowSast = SessionClock.tomorrowDateSast(trustedMs)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val savedSast = SessionClock.formatDateTimeSast(trustedMs)
+        val active = loadActiveRules()
+        val londonLabel = active.londonStart.ifBlank { "08:50" }
 
-        dao.upsertRules(
-            RulesEntity(
-                ruleType = "PENDING",
-                propRiskUsd = newRules.propRiskUsd.coerceAtLeast(1.0),
-                countdownMinutes = newRules.countdownMinutes.coerceIn(1, 60),
-                londonStart = newRules.londonStart.trim(),
-                londonEnd = newRules.londonEnd.trim(),
-                newYorkStart = newRules.newYorkStart.trim(),
-                newYorkEnd = newRules.newYorkEnd.trim(),
-                setupsPerSession = newRules.setupsPerSession.coerceIn(1, 10),
-                liveDepositsPerSession = newRules.liveDepositsPerSession.coerceIn(1, 10),
-                effectiveDateSast = tomorrowSast,
-                updatedAtEpochMs = trustedMs
+        if (turnOn) {
+            val wasPending = anchor.fomoPendingOff
+            dataStore.setFomoState(
+                enabled = true,
+                pendingOff = false,
+                savedAtEpochMs = 0L,
+                savedAtSast = "",
+                pendingOffDateSast = "",
+                pendingOffEpochMs = 0L,
+                pendingOffLabelSast = ""
             )
-        )
-        dataStore.setLastPendingDate(tomorrowSast)
-        logEvent("RULES", "Saved pending rules (Pending - Applies Tomorrow: $tomorrowSast SAST)", trustedMs)
-        evaluateLocked(null, null, null)
-        return tomorrowSast
-    }
+            val msg = if (wasPending) {
+                "CANCELLED Pending FOMO Protection OFF | Active stays: ON | At: $savedSast"
+            } else {
+                "ACTIVATED FOMO Protection | Old: OFF | New: ON (immediate) | Saved: $savedSast | Activated: $savedSast"
+            }
+            logEvent("FOMO", msg, trustedMs)
+            evaluateLocked(null, null, null)
+            return@withLock true to "FOMO Protection is ON immediately."
+        }
 
-    /**
-     * Start a mandatory 24-hour anti-bypass request inside the app.
-     * Protection stays fully active throughout the entire 24 hours.
-     */
-    suspend fun startAntiBypassRequest(type: BypassRequestType) = mutex.withLock {
-        val anchor = dataStore.getAnchor()
-        if (anchor.uninstallRequestActive || anchor.unlockWindowActive) return@withLock
-        val nowElapsed = SessionClock.elapsedRealtime()
-        val bootCount = SessionClock.getBootCount(context)
-        val trustedMs = SessionClock.computeTrustedEpochMs(
-            System.currentTimeMillis(),
-            nowElapsed,
-            bootCount,
-            anchor.trustedWallClockMs,
-            anchor.trustedElapsedRealtimeMs,
-            anchor.trustedBootCount,
-            anchor.tamperDetected
+        if (!anchor.fomoProtectionEnabled) {
+            return@withLock true to "FOMO Protection is already OFF."
+        }
+
+        val (effectiveDate, effectiveEpochMs) = SessionClock.nextLondonEffectiveDateAndEpoch(
+            trustedEpochMs = trustedMs,
+            londonStartHhMm = londonLabel
         )
-        dataStore.setUninstallRequest(
-            active = true,
-            typeName = type.name,
-            targetEpochMs = trustedMs + UNINSTALL_COOLDOWN_MS,
-            targetElapsedMs = nowElapsed + UNINSTALL_COOLDOWN_MS,
-            bootCount = bootCount
+        val appliesLabel = "$effectiveDate $londonLabel SAST"
+        val restarted = anchor.fomoPendingOff
+        dataStore.setFomoState(
+            enabled = true,
+            pendingOff = true,
+            savedAtEpochMs = trustedMs,
+            savedAtSast = savedSast,
+            pendingOffDateSast = effectiveDate,
+            pendingOffEpochMs = effectiveEpochMs,
+            pendingOffLabelSast = appliesLabel
         )
         logEvent(
-            "ANTI_BYPASS",
-            "24h request started for ${type.label} — protection stays fully active",
+            "FOMO",
+            "${if (restarted) "PENDING RESTARTED" else "PENDING SAVED"} FOMO Protection | Old: ON | New: OFF | Saved: $savedSast | Applies: $appliesLabel",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+        return@withLock true to "Pending: OFF | Applies: $appliesLabel"
+    }
+
+    suspend fun cancelPendingFomoOff() = mutex.withLock {
+        val anchor = dataStore.getAnchor()
+        if (!anchor.fomoPendingOff) return@withLock
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val cancelledSast = SessionClock.formatDateTimeSast(trustedMs)
+        val oldLabel = anchor.fomoPendingOffLabelSast
+        dataStore.setFomoState(
+            enabled = true,
+            pendingOff = false,
+            savedAtEpochMs = 0L,
+            savedAtSast = "",
+            pendingOffDateSast = "",
+            pendingOffEpochMs = 0L,
+            pendingOffLabelSast = ""
+        )
+        logEvent(
+            "FOMO",
+            "CANCELLED Pending FOMO Protection | Active stays: ON | Cancelled Pending: OFF (was $oldLabel) | At: $cancelledSast",
             trustedMs
         )
         evaluateLocked(null, null, null)
     }
 
-    /**
-     * After the 24h timer finishes, user must type exact keyword ("UNINSTALL" or "CONFIRM").
-     * Only then does a strict 5-minute window open.
-     */
-    suspend fun confirmSecondStepAndOpen5MinWindow(typedText: String): Pair<Boolean, String> = mutex.withLock {
+    // ---- TIER 2 PER-SETTING SAVE / RESTART / CANCEL (next London start after Save) ----
+    suspend fun saveTier2Setting(key: Tier2FieldKey, encodedValue: String): Pair<Boolean, String> = mutex.withLock {
         val anchor = dataStore.getAnchor()
-        if (!anchor.uninstallRequestActive) return false to "No active 24-hour request."
-        val type = runCatching { BypassRequestType.valueOf(anchor.uninstallRequestType) }
-            .getOrDefault(BypassRequestType.UNINSTALL)
         val nowElapsed = SessionClock.elapsedRealtime()
         val bootCount = SessionClock.getBootCount(context)
-        val trustedMs = SessionClock.computeTrustedEpochMs(
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val savedSast = SessionClock.formatDateTimeSast(trustedMs)
+        val active = loadActiveRules()
+        val londonLabel = active.londonStart.ifBlank { "08:50" }
+        val (effectiveDate, effectiveEpochMs) = SessionClock.nextLondonEffectiveDateAndEpoch(
+            trustedEpochMs = trustedMs,
+            londonStartHhMm = londonLabel
+        )
+        val appliesLabel = "$effectiveDate $londonLabel SAST"
+        val cleanEncoded = encodedValue.trim()
+        val displayNew = formatEncodedTier2(key, cleanEncoded)
+        val activeDisplay = formatActiveTier2(key, active)
+
+        val pendingMap = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json).toMutableMap()
+        if (displayNew == activeDisplay) {
+            if (pendingMap.remove(key) != null) {
+                dataStore.savePendingTier2Map(pendingMap)
+                logEvent(
+                    key.category,
+                    "CANCELLED Pending ${key.label} (matches Active $activeDisplay) | At: $savedSast",
+                    trustedMs
+                )
+                evaluateLocked(null, null, null)
+            }
+            return@withLock true to "${key.label} already Active: $activeDisplay"
+        }
+
+        val restarted = pendingMap.containsKey(key)
+        pendingMap[key] = PendingTier2Item(
+            key = key,
+            encodedValue = cleanEncoded,
+            displayValue = displayNew,
+            savedAtEpochMs = trustedMs,
+            savedAtSast = savedSast,
+            appliesAtEpochMs = effectiveEpochMs,
+            appliesDateSast = effectiveDate,
+            appliesLabelSast = appliesLabel
+        )
+        dataStore.savePendingTier2Map(pendingMap)
+        logEvent(
+            key.category,
+            "${if (restarted) "PENDING RESTARTED" else "PENDING SAVED"} ${key.label} | Old: $activeDisplay | New: $displayNew | Saved: $savedSast | Applies: $appliesLabel",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+        return@withLock true to "${key.label} saved — Pending: $displayNew | Applies: $appliesLabel"
+    }
+
+    suspend fun cancelPendingTier2Setting(key: Tier2FieldKey) = mutex.withLock {
+        val anchor = dataStore.getAnchor()
+        val pendingMap = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json).toMutableMap()
+        val removed = pendingMap.remove(key) ?: return@withLock
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val cancelledSast = SessionClock.formatDateTimeSast(trustedMs)
+        val activeDisplay = formatActiveTier2(key, loadActiveRules())
+        dataStore.savePendingTier2Map(pendingMap)
+        logEvent(
+            key.category,
+            "CANCELLED Pending ${key.label} | Active stays: $activeDisplay | Cancelled Pending: ${removed.displayValue} (was ${removed.appliesLabelSast}) | At: $cancelledSast",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+    }
+
+    // ---- TIER 1 SESSION TIMES (ALWAYS EDITABLE, AUTO-APPLIES EXACTLY 24H AFTER SAVE) ----
+    suspend fun saveSessionTimes(
+        londonStart: String,
+        londonEnd: String,
+        newYorkStart: String,
+        newYorkEnd: String
+    ): Pair<Boolean, String> = mutex.withLock {
+        val anchor = dataStore.getAnchor()
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val savedSast = SessionClock.formatDateTimeSast(trustedMs)
+
+        val ls = londonStart.trim()
+        val le = londonEnd.trim()
+        val ns = newYorkStart.trim()
+        val ne = newYorkEnd.trim()
+        val active = loadActiveRules()
+        val oldStr = "London ${active.londonStart}-${active.londonEnd}, NY ${active.newYorkStart}-${active.newYorkEnd}"
+        val newStr = "London $ls-$le, NY $ns-$ne"
+
+        val existing = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson)
+        if (ls == active.londonStart && le == active.londonEnd && ns == active.newYorkStart && ne == active.newYorkEnd) {
+            if (existing != null) {
+                dataStore.savePendingSessionTimes(null)
+                logEvent(
+                    "TIER 1",
+                    "CANCELLED Pending Session Times (matches Active: $oldStr) | At: $savedSast",
+                    trustedMs
+                )
+                evaluateLocked(null, null, null)
+            }
+            return@withLock true to "Session times already Active: $oldStr"
+        }
+
+        val appliesAtEpochMs = trustedMs + TIER1_DELAY_MS
+        val appliesElapsedMs = nowElapsed + TIER1_DELAY_MS
+        val appliesLabel = SessionClock.formatDateTimeSast(appliesAtEpochMs)
+        val pending = PendingSessionTimesState(
+            londonStart = ls,
+            londonEnd = le,
+            newYorkStart = ns,
+            newYorkEnd = ne,
+            savedAtEpochMs = trustedMs,
+            savedAtSast = savedSast,
+            appliesAtEpochMs = appliesAtEpochMs,
+            appliesElapsedMs = appliesElapsedMs,
+            bootCount = bootCount,
+            appliesLabelSast = appliesLabel
+        )
+        dataStore.savePendingSessionTimes(pending)
+        logEvent(
+            "TIER 1",
+            "${if (existing != null) "PENDING RESTARTED" else "PENDING SAVED"} Session Times | Old: $oldStr | New: $newStr | Saved: $savedSast | Applies: $appliesLabel",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+        return@withLock true to "Pending Session Times saved — Applies automatically: $appliesLabel"
+    }
+
+    suspend fun cancelPendingSessionTimes() = mutex.withLock {
+        val anchor = dataStore.getAnchor()
+        val existing = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson) ?: return@withLock
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val cancelledSast = SessionClock.formatDateTimeSast(trustedMs)
+        val a = loadActiveRules()
+        dataStore.savePendingSessionTimes(null)
+        logEvent(
+            "TIER 1",
+            "CANCELLED Pending Session Times | Active stays: London ${a.londonStart}-${a.londonEnd}, NY ${a.newYorkStart}-${a.newYorkEnd} | Cancelled Pending: London ${existing.londonStart}-${existing.londonEnd}, NY ${existing.newYorkStart}-${existing.newYorkEnd} | At: $cancelledSast",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+    }
+
+    // ---- TIER 1 GUARD PROTECTIONS (ON immediate; OFF auto-applies 24h after Save) ----
+    suspend fun saveGuardProtection(type: BypassRequestType, turnOn: Boolean): Pair<Boolean, String> = mutex.withLock {
+        if (type == BypassRequestType.SESSION_TIMES) return@withLock false to "Use Settings -> Session Times."
+        val anchor = dataStore.getAnchor()
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val savedSast = SessionClock.formatDateTimeSast(trustedMs)
+        val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson).toMutableMap()
+        val current = guards[type] ?: GuardControlState(type = type, active = true)
+
+        if (turnOn) {
+            if (current.active && !current.pendingOff) {
+                return@withLock true to "${type.label} is already ON."
+            }
+            guards[type] = GuardControlState(type = type, active = true)
+            dataStore.saveGuardControls(guards)
+            logEvent(
+                "TIER 1",
+                if (current.pendingOff) {
+                    "CANCELLED Pending ${type.label} OFF | Active stays: ON | At: $savedSast"
+                } else {
+                    "ACTIVATED ${type.label} | Old: OFF | New: ON (immediate) | Saved: $savedSast | Activated: $savedSast"
+                },
+                trustedMs
+            )
+            evaluateLocked(null, null, null)
+            return@withLock true to "${type.label} is ON immediately."
+        }
+
+        if (!current.active && type != BypassRequestType.TIME_CHANGE) {
+            return@withLock true to "${type.label} is already OFF."
+        }
+
+        val appliesAtEpochMs = trustedMs + TIER1_DELAY_MS
+        val appliesElapsedMs = nowElapsed + TIER1_DELAY_MS
+        val appliesLabel = SessionClock.formatDateTimeSast(appliesAtEpochMs)
+        val restarted = current.pendingOff
+        guards[type] = GuardControlState(
+            type = type,
+            active = current.active,
+            pendingOff = true,
+            savedAtEpochMs = trustedMs,
+            savedAtSast = savedSast,
+            appliesAtEpochMs = appliesAtEpochMs,
+            appliesElapsedMs = appliesElapsedMs,
+            bootCount = bootCount,
+            appliesLabelSast = appliesLabel
+        )
+        dataStore.saveGuardControls(guards)
+        val oldLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "ON"
+        val newLbl = if (type == BypassRequestType.TIME_CHANGE) "CLEARED" else "OFF"
+        logEvent(
+            "TIER 1",
+            "${if (restarted) "PENDING RESTARTED" else "PENDING SAVED"} ${type.label} | Old: $oldLbl | New: $newLbl | Saved: $savedSast | Applies: $appliesLabel",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+        return@withLock true to "Pending: $newLbl | Applies automatically: $appliesLabel"
+    }
+
+    suspend fun cancelPendingGuardProtection(type: BypassRequestType) = mutex.withLock {
+        val anchor = dataStore.getAnchor()
+        val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson).toMutableMap()
+        val current = guards[type] ?: return@withLock
+        if (!current.pendingOff) return@withLock
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
+        val cancelledSast = SessionClock.formatDateTimeSast(trustedMs)
+        val oldLabel = current.appliesLabelSast
+        guards[type] = GuardControlState(type = type, active = current.active)
+        dataStore.saveGuardControls(guards)
+        val activeLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "ON"
+        logEvent(
+            "TIER 1",
+            "CANCELLED Pending ${type.label} | Active stays: $activeLbl | Cancelled was: $oldLabel | At: $cancelledSast",
+            trustedMs
+        )
+        evaluateLocked(null, null, null)
+    }
+
+    suspend fun logSystemEvent(category: String, message: String) = mutex.withLock {
+        logEvent(category, message, System.currentTimeMillis())
+    }
+
+    private fun trustedNowLocked(anchor: AnchorData, nowElapsed: Long, bootCount: Int): Long {
+        return SessionClock.computeTrustedEpochMs(
             System.currentTimeMillis(),
             nowElapsed,
             bootCount,
@@ -300,72 +561,6 @@ class ProtectorRepository(private val context: Context) {
             anchor.trustedBootCount,
             anchor.tamperDetected
         )
-        val remaining = computeRemainingSec(
-            anchor.uninstallTargetEpochMs,
-            anchor.uninstallTargetElapsedMs,
-            anchor.uninstallBootCount,
-            trustedMs,
-            nowElapsed,
-            bootCount
-        )
-        if (remaining > 0L) {
-            return false to "24-hour countdown not finished (${SessionClock.formatCountdown(remaining)} left)."
-        }
-
-        val expected = type.requiredKeyword
-        if (!typedText.trim().equals(expected, ignoreCase = false)) {
-            logEvent("TAMPER", "Incorrect second confirmation entered for ${type.label}", trustedMs)
-            return false to "Type $expected exactly in capitals to unlock the 5-minute window."
-        }
-
-        dataStore.setUnlockWindow(
-            active = true,
-            endEpochMs = trustedMs + UNLOCK_WINDOW_MS,
-            endElapsedMs = nowElapsed + UNLOCK_WINDOW_MS,
-            bootCount = bootCount
-        )
-        logEvent("SECURITY", "Second confirmation ($expected) accepted — 5-minute window opened for ${type.label}", trustedMs)
-        evaluateLocked(null, null, null)
-        return true to "5-minute window active. Protection re-locks automatically when timer hits 0:00."
-    }
-
-    suspend fun cancelAntiBypassAndRelock() = mutex.withLock {
-        dataStore.setUninstallRequest(
-            active = false,
-            typeName = BypassRequestType.UNINSTALL.name,
-            targetEpochMs = 0L,
-            targetElapsedMs = 0L,
-            bootCount = -1
-        )
-        dataStore.setUnlockWindow(
-            active = false,
-            endEpochMs = 0L,
-            endElapsedMs = 0L,
-            bootCount = -1
-        )
-        logEvent("SECURITY", "Anti-bypass request / 5m window cancelled — full protection active", System.currentTimeMillis())
-        evaluateLocked(null, null, null)
-    }
-
-    suspend fun clearTamperFlagDuringUnlockWindow(): Boolean = mutex.withLock {
-        val anchor = dataStore.getAnchor()
-        if (!anchor.unlockWindowActive) return false
-        dataStore.saveClockAnchor(
-            wallMs = anchor.trustedWallClockMs,
-            elapsedMs = SessionClock.elapsedRealtime(),
-            bootCount = SessionClock.getBootCount(context),
-            networkSynced = anchor.networkTimeSynced,
-            networkSource = anchor.networkSource,
-            tamperDetected = false,
-            tamperReason = ""
-        )
-        logEvent("SECURITY", "Time-tamper lock cleared during authorized 5-minute window", System.currentTimeMillis())
-        evaluateLocked(null, null, null)
-        return true
-    }
-
-    suspend fun logSystemEvent(category: String, message: String) = mutex.withLock {
-        logEvent(category, message, System.currentTimeMillis())
     }
 
     private suspend fun syncNetworkTimeIfNeededLocked(force: Boolean): Boolean {
@@ -417,35 +612,45 @@ class ProtectorRepository(private val context: Context) {
         val bootCount = SessionClock.getBootCount(context)
 
         val trustedMs = computeAndRecordClockAnchor(nowWall, nowElapsed, bootCount, anchor)
-        anchor = dataStore.getAnchor()
+        val todaySast = SessionClock.todayDateSast(trustedMs)
+        ensureDefaultActiveRules(todaySast, trustedMs)
+        promoteDueChangesLocked(trustedMs, nowElapsed, bootCount)
 
-        // Expire 5-minute window automatically when elapsed time reaches 0
-        if (anchor.unlockWindowActive) {
-            val winRemSec = computeRemainingSec(
-                anchor.unlockWindowEndEpochMs,
-                anchor.unlockWindowEndElapsedMs,
-                anchor.unlockWindowBootCount,
+        anchor = dataStore.getAnchor()
+        val activeRules = loadActiveRules()
+        val pendingTier2Map = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json)
+        val rawPendingSession = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson)
+        val pendingSession = rawPendingSession?.copy(
+            remainingSeconds = computeRemainingSec(
+                rawPendingSession.appliesAtEpochMs,
+                rawPendingSession.appliesElapsedMs,
+                rawPendingSession.bootCount,
                 trustedMs,
                 nowElapsed,
                 bootCount
             )
-            if (winRemSec <= 0L) {
-                dataStore.setUnlockWindow(false, 0L, 0L, -1)
-                logEvent("SECURITY", "5-minute unlock window expired — protection fully locked again", trustedMs)
-                anchor = dataStore.getAnchor()
-            }
+        )
+        val rawGuards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson)
+        val guardsWithRemaining = rawGuards.mapValues { (_, g) ->
+            if (g.pendingOff) {
+                g.copy(
+                    remainingSeconds = computeRemainingSec(
+                        g.appliesAtEpochMs,
+                        g.appliesElapsedMs,
+                        g.bootCount,
+                        trustedMs,
+                        nowElapsed,
+                        bootCount
+                    )
+                )
+            } else g
         }
 
-        val todaySast = SessionClock.todayDateSast(trustedMs)
-        ensureDefaultActiveRules(todaySast, trustedMs)
-        promotePendingRulesIfDue(todaySast, trustedMs)
-
-        val activeRules = loadActiveRules()
-        val pendingRules = loadPendingRules()
         val perms = PermissionChecker.checkAll(context)
         val effectiveAccessibility = accessibilityOverride ?: perms.accessibilityEnabled
+        val disableAccProtOn = guardsWithRemaining[BypassRequestType.DISABLE_ACCESSIBILITY]?.active ?: true
 
-        if (anchor.protectionStarted && !effectiveAccessibility && !anchor.unlockWindowActive) {
+        if (anchor.protectionStarted && !effectiveAccessibility && disableAccProtOn) {
             AlertNotifier.showAccessibilityOffNotification(context)
             if (anchor.accessibilityWasEnabled) {
                 logEvent("TAMPER", "Accessibility Service detected OFF", trustedMs)
@@ -491,70 +696,56 @@ class ProtectorRepository(private val context: Context) {
             )
         }
 
-        val reqType = runCatching { BypassRequestType.valueOf(anchor.uninstallRequestType) }
-            .getOrDefault(BypassRequestType.UNINSTALL)
-        val waitRemainingSec = if (anchor.uninstallRequestActive) {
-            computeRemainingSec(
-                anchor.uninstallTargetEpochMs,
-                anchor.uninstallTargetElapsedMs,
-                anchor.uninstallBootCount,
-                trustedMs,
-                nowElapsed,
-                bootCount
-            )
-        } else 0L
-
-        val windowRemainingSec = if (anchor.unlockWindowActive) {
-            computeRemainingSec(
-                anchor.unlockWindowEndEpochMs,
-                anchor.unlockWindowEndElapsedMs,
-                anchor.unlockWindowBootCount,
-                trustedMs,
-                nowElapsed,
-                bootCount
-            )
-        } else 0L
-
-        val uninstallState = UninstallLockState(
-            requestActive = anchor.uninstallRequestActive,
-            requestType = reqType,
-            awaitSecondConfirmation = anchor.uninstallRequestActive && waitRemainingSec <= 0L,
-            unlockWindowActive = anchor.unlockWindowActive && windowRemainingSec > 0L,
-            unlockReady = anchor.unlockWindowActive && windowRemainingSec > 0L,
-            remainingSeconds = waitRemainingSec,
-            windowRemainingSeconds = windowRemainingSec
-        )
-
-        // Overlay priority:
-        // 1. Settings protection block (Force Stop / Clear Data / Uninstall / Accessibility / Device Admin)
-        // 2. Time-tamper lock when manual clock jump detected over MT5
-        // 3. Normal MT5 discipline overlay
+        // Determine if any detected Android Settings page is still actively protected
         val settingsBlockReasonNow = blockedSettingsReason
+        val matchingGuardControl = settingsBlockReasonNow?.let { reason ->
+            resolveGuardControlForSettingsReason(reason, guardsWithRemaining)
+        }
+        val shouldBlockSettingsPage = matchingGuardControl != null
+
+        // Build summary uninstallLock for Home status badge
+        val activePendingGuard = GUARD_CONTROL_TYPES
+            .mapNotNull { guardsWithRemaining[it]?.takeIf { c -> c.pendingOff } }
+            .minByOrNull { it.remainingSeconds }
+        val uninstallState = when {
+            activePendingGuard != null -> UninstallLockState(
+                requestActive = true,
+                requestType = activePendingGuard.type,
+                remainingSeconds = activePendingGuard.remainingSeconds
+            )
+            pendingSession != null -> UninstallLockState(
+                requestActive = true,
+                requestType = BypassRequestType.SESSION_TIMES,
+                remainingSeconds = pendingSession.remainingSeconds
+            )
+            else -> UninstallLockState(requestActive = false)
+        }
+
+        val licenseActiveNow = (context.applicationContext as? ProtectorApp)?.isLicenseInitializedAndActive() ?: false
         val overlayToShow = when {
-            anchor.protectionStarted && settingsBlockReasonNow != null && !uninstallState.unlockWindowActive -> {
-                val msg = when {
-                    uninstallState.requestActive && waitRemainingSec > 0L ->
-                        "24h countdown remaining: ${SessionClock.formatCountdown(waitRemainingSec)}"
-                    uninstallState.awaitSecondConfirmation ->
-                        "Open The Protector and type ${reqType.requiredKeyword} to open the 5-minute window."
-                    else ->
-                        "Submit a 24-hour request inside The Protector first."
+            !licenseActiveNow -> OverlayDecision(type = OverlayType.NONE)
+
+            anchor.protectionStarted && shouldBlockSettingsPage && matchingGuardControl != null -> {
+                val msg = if (matchingGuardControl.pendingOff && matchingGuardControl.remainingSeconds > 0L) {
+                    "Auto-applies in: ${SessionClock.formatCountdown(matchingGuardControl.remainingSeconds)} (${matchingGuardControl.appliesLabelSast})"
+                } else {
+                    "Protection is ON. Save OFF inside Guard to start a 24h auto-apply countdown."
                 }
                 OverlayDecision(
                     type = OverlayType.SETTINGS_PROTECT_BLOCK,
                     title = "The Protector 🔥 — Blocked",
                     message = msg,
                     secondaryText = "Protected page: $settingsBlockReasonNow",
-                    countdownRemainingSeconds = if (uninstallState.requestActive && waitRemainingSec > 0L) waitRemainingSec else 0L
+                    countdownRemainingSeconds = if (matchingGuardControl.pendingOff) matchingGuardControl.remainingSeconds else 0L
                 )
             }
 
-            anchor.protectionStarted && anchor.tamperDetected && snapshot.isMt5Foreground && !uninstallState.unlockWindowActive -> {
+            anchor.protectionStarted && anchor.tamperDetected && snapshot.isMt5Foreground -> {
                 OverlayDecision(
                     type = OverlayType.TIME_TAMPER_LOCK,
                     title = "The Protector 🔥 — Time Tamper Lock",
                     message = "MT5/MT4 Locked — Manual clock change detected",
-                    secondaryText = anchor.tamperReason.ifBlank { "Wait for network UTC verification or request 24h review inside app." }
+                    secondaryText = anchor.tamperReason.ifBlank { "Wait for network UTC verification or save Clear Tamper Lock (+24h) in Guard." }
                 )
             }
 
@@ -582,6 +773,10 @@ class ProtectorRepository(private val context: Context) {
             )
         } else 0L
 
+        val fomoRemSec = if (anchor.fomoPendingOff && anchor.fomoPendingOffEpochMs > 0L) {
+            ((anchor.fomoPendingOffEpochMs - trustedMs).coerceAtLeast(0L) + 999L) / 1000L
+        } else 0L
+
         val readStatus = when {
             !effectiveAccessibility -> "Accessibility Service OFF"
             !snapshot.isMt5Foreground -> UNKNOWN_MT5_TEXT
@@ -595,13 +790,24 @@ class ProtectorRepository(private val context: Context) {
             currentSastTime = sessionEval.timeSast,
             currentSession = sessionEval.sessionType,
             nextSessionLabel = sessionEval.nextSessionLabel,
+            nextSessionCountdownSeconds = ((sessionEval.nextSessionEpochMs - trustedMs).coerceAtLeast(0L)) / 1000L,
             accountMode = modeEnum,
             activeRules = activeRules,
-            pendingRules = pendingRules,
+            pendingTier2Items = pendingTier2Map,
+            pendingSessionTimes = pendingSession,
+            guardControls = guardsWithRemaining,
+            fomoProtectionEnabled = anchor.fomoProtectionEnabled,
+            fomoPendingOff = anchor.fomoPendingOff,
+            fomoSavedAtEpochMs = anchor.fomoSavedAtEpochMs,
+            fomoSavedAtSast = anchor.fomoSavedAtSast,
+            fomoPendingOffDateSast = anchor.fomoPendingOffDateSast,
+            fomoPendingOffEpochMs = anchor.fomoPendingOffEpochMs,
+            fomoPendingOffLabelSast = anchor.fomoPendingOffLabelSast,
+            fomoPendingRemainingSeconds = fomoRemSec,
             mt5Snapshot = snapshot,
             permissions = perms.copy(accessibilityEnabled = effectiveAccessibility),
             overlayDecision = overlayToShow,
-            sessionLocked = result.updatedState.isSessionLocked || (anchor.tamperDetected && !uninstallState.unlockWindowActive),
+            sessionLocked = result.updatedState.isSessionLocked || anchor.tamperDetected,
             sessionLockReason = if (anchor.tamperDetected) "Time tamper lock: ${anchor.tamperReason}" else result.updatedState.lockReason,
             monitorLockActive = result.updatedState.isMonitorLockActive,
             countdownActive = result.updatedState.countdownActive,
@@ -620,8 +826,171 @@ class ProtectorRepository(private val context: Context) {
                 lastTrustedEpochMs = trustedMs
             ),
             protectionStarted = anchor.protectionStarted,
-            lastReadError = readStatus
+            lastReadError = readStatus,
+            lastTrustedEpochMs = trustedMs
         )
+    }
+
+    private fun resolveGuardControlForSettingsReason(
+        reason: String,
+        guards: Map<BypassRequestType, GuardControlState>
+    ): GuardControlState? {
+        val lower = reason.lowercase()
+        val candidates = when {
+            lower.contains("accessibility") -> listOf(BypassRequestType.DISABLE_ACCESSIBILITY)
+            lower.contains("device admin") || lower.contains("uninstall") ->
+                if (lower.contains("app info")) {
+                    listOf(BypassRequestType.FORCE_STOP, BypassRequestType.CLEAR_DATA, BypassRequestType.UNINSTALL)
+                } else {
+                    listOf(BypassRequestType.UNINSTALL)
+                }
+            lower.contains("force stop") || lower.contains("clear data") || lower.contains("clear storage") || lower.contains("app info") ->
+                listOf(BypassRequestType.FORCE_STOP, BypassRequestType.CLEAR_DATA)
+            else -> listOf(BypassRequestType.UNINSTALL)
+        }
+        val activeOnes = candidates.mapNotNull { guards[it]?.takeIf { c -> c.active } }
+        return activeOnes.firstOrNull()
+    }
+
+    private suspend fun promoteDueChangesLocked(
+        trustedMs: Long,
+        nowElapsed: Long,
+        bootCount: Int
+    ) {
+        val activatedSast = SessionClock.formatDateTimeSast(trustedMs)
+        var anchor = dataStore.getAnchor()
+        val activeEntity = dao.getRules("ACTIVE") ?: return
+
+        // 1. Auto-apply Tier 1 Session Times EXACTLY 24h after Save (no return/confirm required)
+        val pendingSession = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson)
+        if (pendingSession != null) {
+            val remSec = computeRemainingSec(
+                pendingSession.appliesAtEpochMs,
+                pendingSession.appliesElapsedMs,
+                pendingSession.bootCount,
+                trustedMs,
+                nowElapsed,
+                bootCount
+            )
+            if (remSec <= 0L) {
+                val oldStr = "London ${activeEntity.londonStart}-${activeEntity.londonEnd}, NY ${activeEntity.newYorkStart}-${activeEntity.newYorkEnd}"
+                val newStr = "London ${pendingSession.londonStart}-${pendingSession.londonEnd}, NY ${pendingSession.newYorkStart}-${pendingSession.newYorkEnd}"
+                dao.upsertRules(
+                    activeEntity.copy(
+                        londonStart = pendingSession.londonStart,
+                        londonEnd = pendingSession.londonEnd,
+                        newYorkStart = pendingSession.newYorkStart,
+                        newYorkEnd = pendingSession.newYorkEnd,
+                        updatedAtEpochMs = trustedMs
+                    )
+                )
+                dataStore.savePendingSessionTimes(null)
+                logEvent(
+                    "TIER 1",
+                    "ACTIVATED Session Times | Old: $oldStr | New: $newStr | Saved: ${pendingSession.savedAtSast} | Scheduled: ${pendingSession.appliesLabelSast} | Activated: $activatedSast",
+                    trustedMs
+                )
+            }
+        }
+
+        // 2. Auto-apply Tier 1 Guard Protections EXACTLY 24h after Save (no return/confirm required)
+        val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson).toMutableMap()
+        var guardsChanged = false
+        for (type in GUARD_CONTROL_TYPES) {
+            val g = guards[type] ?: continue
+            if (!g.pendingOff) continue
+            val remSec = computeRemainingSec(
+                g.appliesAtEpochMs,
+                g.appliesElapsedMs,
+                g.bootCount,
+                trustedMs,
+                nowElapsed,
+                bootCount
+            )
+            if (remSec <= 0L) {
+                guardsChanged = true
+                if (type == BypassRequestType.TIME_CHANGE) {
+                    guards[type] = GuardControlState(type = type, active = true)
+                    anchor = dataStore.getAnchor()
+                    dataStore.saveClockAnchor(
+                        wallMs = trustedMs,
+                        elapsedMs = nowElapsed,
+                        bootCount = bootCount,
+                        networkSynced = anchor.networkTimeSynced,
+                        networkSource = anchor.networkSource,
+                        tamperDetected = false,
+                        tamperReason = ""
+                    )
+                    logEvent(
+                        "TIER 1",
+                        "ACTIVATED ${type.label} | Old: LOCKED | New: CLEARED | Saved: ${g.savedAtSast} | Scheduled: ${g.appliesLabelSast} | Activated: $activatedSast",
+                        trustedMs
+                    )
+                } else {
+                    guards[type] = GuardControlState(type = type, active = false)
+                    logEvent(
+                        "TIER 1",
+                        "ACTIVATED ${type.label} | Old: ON | New: OFF | Saved: ${g.savedAtSast} | Scheduled: ${g.appliesLabelSast} | Activated: $activatedSast",
+                        trustedMs
+                    )
+                }
+            }
+        }
+        if (guardsChanged) {
+            dataStore.saveGuardControls(guards)
+        }
+
+        // 3. Auto-apply Tier 2 settings & FOMO OFF strictly at next London start (never NY, never mid-session)
+        var latestActive = dao.getRules("ACTIVE") ?: return
+        val sessionEval = SessionClock.evaluateSession(trustedMs, latestActive.toConfig())
+        val currentState = dao.getSessionState()
+        val safeBetweenSessions = currentState == null || (
+            currentState.lastKnownOpenPositions == 0 &&
+                !currentState.isMonitorLockActive &&
+                (sessionEval.sessionType == SessionType.CLOSED || currentState.setupsUsedSession == 0)
+            )
+        if (!safeBetweenSessions) return
+
+        anchor = dataStore.getAnchor()
+        val pendingMap = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json).toMutableMap()
+        var tier2Changed = false
+        for ((key, item) in pendingMap.toList()) {
+            if (trustedMs >= item.appliesAtEpochMs && item.appliesAtEpochMs > 0L) {
+                val oldDisplay = formatActiveTier2(key, latestActive.toConfig())
+                latestActive = applyTier2ItemToEntity(latestActive, item, trustedMs)
+                pendingMap.remove(key)
+                tier2Changed = true
+                logEvent(
+                    key.category,
+                    "ACTIVATED ${key.label} | Old: $oldDisplay | New: ${item.displayValue} | Saved: ${item.savedAtSast} | Scheduled: ${item.appliesLabelSast} | Activated: $activatedSast",
+                    trustedMs
+                )
+            }
+        }
+        if (tier2Changed) {
+            dao.upsertRules(latestActive)
+            dataStore.savePendingTier2Map(pendingMap)
+        }
+
+        // 4. Auto-apply pending FOMO OFF at next London start
+        if (anchor.fomoPendingOff && anchor.fomoPendingOffEpochMs > 0L && trustedMs >= anchor.fomoPendingOffEpochMs) {
+            val savedSast = anchor.fomoSavedAtSast.ifBlank { "unknown" }
+            val scheduledLabel = anchor.fomoPendingOffLabelSast
+            dataStore.setFomoState(
+                enabled = false,
+                pendingOff = false,
+                savedAtEpochMs = 0L,
+                savedAtSast = "",
+                pendingOffDateSast = "",
+                pendingOffEpochMs = 0L,
+                pendingOffLabelSast = ""
+            )
+            logEvent(
+                "FOMO",
+                "ACTIVATED FOMO Protection | Old: ON | New: OFF | Saved: $savedSast | Scheduled: $scheduledLabel | Activated: $activatedSast",
+                trustedMs
+            )
+        }
     }
 
     private suspend fun computeAndRecordClockAnchor(
@@ -639,9 +1008,6 @@ class ProtectorRepository(private val context: Context) {
             lastBootCount = anchor.trustedBootCount
         )
 
-        // Strict anti-bypass: once network time is anchored on this boot,
-        // compute session time ONLY from anchoredUtc + elapsedRealtime delta.
-        // Never allow manual phone clock jumps to pull time forward or backward!
         val trustedMs = if (anchor.trustedWallClockMs > 0L &&
             anchor.trustedBootCount >= 0 &&
             anchor.trustedBootCount == bootCount
@@ -710,22 +1076,75 @@ class ProtectorRepository(private val context: Context) {
         }
     }
 
-    private suspend fun promotePendingRulesIfDue(todaySast: String, nowMs: Long) {
-        val pending = dao.getRules("PENDING") ?: return
-        if (pending.effectiveDateSast.isNotBlank() && todaySast >= pending.effectiveDateSast) {
-            dao.upsertRules(pending.copy(ruleType = "ACTIVE", updatedAtEpochMs = nowMs))
-            dao.deletePendingRules()
-            dataStore.setLastPendingDate("")
-            logEvent("RULES", "Pending rules became ACTIVE for $todaySast SAST", nowMs)
-        }
+    private fun formatActiveTier2(key: Tier2FieldKey, rules: RulesConfig): String = when (key) {
+        Tier2FieldKey.RATIO -> "${rules.ratioFirstPct}/${rules.ratioSecondPct}"
+        Tier2FieldKey.OPENING_PRICE -> rules.openingPrice?.toString() ?: "Not set"
+        Tier2FieldKey.RISK_DISTANCE -> rules.riskDistance?.toString() ?: "Not set"
+        Tier2FieldKey.SETUPS_PER_SESSION -> rules.setupsPerSession.toString()
+        Tier2FieldKey.DEFAULT_LOT_SIZE -> rules.defaultLotSize?.toString() ?: "Not set"
+        Tier2FieldKey.PROP_RISK_USD -> "$${String.format("%.2f", rules.propRiskUsd)}"
+        Tier2FieldKey.COUNTDOWN_MINUTES -> "${rules.countdownMinutes} min"
+        Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> rules.liveDepositsPerSession.toString()
+        Tier2FieldKey.PROP_FIRM_MODE -> if (rules.propFirmModeEnabled) "ON" else "OFF"
     }
+
+    private fun formatEncodedTier2(key: Tier2FieldKey, encoded: String): String = when (key) {
+        Tier2FieldKey.RATIO -> {
+            val first = encoded.toIntOrNull()?.coerceIn(0, 100) ?: 40
+            "$first/${100 - first}"
+        }
+        Tier2FieldKey.OPENING_PRICE,
+        Tier2FieldKey.RISK_DISTANCE,
+        Tier2FieldKey.DEFAULT_LOT_SIZE -> encoded.ifBlank { "Not set" }
+        Tier2FieldKey.SETUPS_PER_SESSION -> (encoded.toIntOrNull()?.coerceIn(1, 10) ?: 1).toString()
+        Tier2FieldKey.PROP_RISK_USD -> "$${String.format("%.2f", encoded.toDoubleOrNull()?.coerceAtLeast(1.0) ?: 20.0)}"
+        Tier2FieldKey.COUNTDOWN_MINUTES -> "${encoded.toIntOrNull()?.coerceIn(1, 60) ?: 2} min"
+        Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> (encoded.toIntOrNull()?.coerceIn(1, 10) ?: 1).toString()
+        Tier2FieldKey.PROP_FIRM_MODE -> if (encoded.equals("true", ignoreCase = true) || encoded.equals("ON", ignoreCase = true)) "ON" else "OFF"
+    }
+
+    private fun applyTier2ItemToEntity(entity: RulesEntity, item: PendingTier2Item, trustedMs: Long): RulesEntity =
+        when (item.key) {
+            Tier2FieldKey.RATIO -> {
+                val first = item.encodedValue.toIntOrNull()?.coerceIn(0, 100) ?: entity.ratioFirstPct
+                entity.copy(ratioFirstPct = first, ratioSecondPct = 100 - first, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.OPENING_PRICE -> {
+                val v = item.encodedValue.takeIf { it.isNotBlank() }?.toDoubleOrNull()?.takeIf { it >= 0.0 }
+                entity.copy(openingPrice = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.RISK_DISTANCE -> {
+                val v = item.encodedValue.takeIf { it.isNotBlank() }?.toDoubleOrNull()?.takeIf { it >= 0.0 }
+                entity.copy(riskDistance = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.SETUPS_PER_SESSION -> {
+                val v = item.encodedValue.toIntOrNull()?.coerceIn(1, 10) ?: entity.setupsPerSession
+                entity.copy(setupsPerSession = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.DEFAULT_LOT_SIZE -> {
+                val v = item.encodedValue.takeIf { it.isNotBlank() }?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                entity.copy(defaultLotSize = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.PROP_RISK_USD -> {
+                val v = item.encodedValue.toDoubleOrNull()?.coerceAtLeast(1.0) ?: entity.propRiskUsd
+                entity.copy(propRiskUsd = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.COUNTDOWN_MINUTES -> {
+                val v = item.encodedValue.toIntOrNull()?.coerceIn(1, 60) ?: entity.countdownMinutes
+                entity.copy(countdownMinutes = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> {
+                val v = item.encodedValue.toIntOrNull()?.coerceIn(1, 10) ?: entity.liveDepositsPerSession
+                entity.copy(liveDepositsPerSession = v, updatedAtEpochMs = trustedMs)
+            }
+            Tier2FieldKey.PROP_FIRM_MODE -> {
+                val v = item.encodedValue.equals("true", ignoreCase = true) || item.encodedValue.equals("ON", ignoreCase = true)
+                entity.copy(propFirmModeEnabled = v, updatedAtEpochMs = trustedMs)
+            }
+        }
 
     private suspend fun loadActiveRules(): RulesConfig {
         return dao.getRules("ACTIVE")?.toConfig() ?: RulesConfig()
-    }
-
-    private suspend fun loadPendingRules(): RulesConfig? {
-        return dao.getRules("PENDING")?.toConfig()
     }
 
     private suspend fun logEvent(category: String, message: String, epochMs: Long) {
@@ -749,6 +1168,13 @@ class ProtectorRepository(private val context: Context) {
         newYorkEnd = newYorkEnd,
         setupsPerSession = setupsPerSession,
         liveDepositsPerSession = liveDepositsPerSession,
-        effectiveDateSast = effectiveDateSast
+        ratioFirstPct = ratioFirstPct,
+        ratioSecondPct = ratioSecondPct,
+        riskDistance = riskDistance,
+        openingPrice = openingPrice,
+        defaultLotSize = defaultLotSize,
+        propFirmModeEnabled = propFirmModeEnabled,
+        effectiveDateSast = effectiveDateSast,
+        effectiveEpochMs = effectiveEpochMs
     )
 }

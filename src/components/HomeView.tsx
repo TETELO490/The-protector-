@@ -132,9 +132,9 @@ export function HomeView({
             {protectionStatus}
           </div>
           <div className="text-xs text-[#64748B] tabular-nums">
-            {state.uninstallRequestActive
-              ? '24h disable timer active'
-              : 'Uninstall lock armed'}
+            {Object.values(state.guardControls).some((c) => c.pendingOff)
+              ? 'Tier 1 pending change active'
+              : 'Anti-bypass lock armed'}
           </div>
         </div>
       </div>
@@ -228,14 +228,72 @@ export function HomeView({
                   {state.activeRules.liveDepositsPerSession}
                 </dd>
               </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">Ratio (Split)</dt>
+                <dd className="font-mono-tabular text-[#F1F5F9]">
+                  {state.activeRules.ratioFirstPct}/{state.activeRules.ratioSecondPct}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">FOMO Protection</dt>
+                <dd
+                  className={`font-mono-tabular ${
+                    state.fomoPendingOff
+                      ? 'text-[#FFAB40]'
+                      : state.fomoProtectionEnabled
+                        ? 'text-[#2ECC71]'
+                        : 'text-[#94A3B8]'
+                  }`}
+                >
+                  {state.fomoPendingOff
+                    ? `ON (Pending OFF ${state.fomoPendingOffDateSast})`
+                    : state.fomoProtectionEnabled
+                      ? 'ON'
+                      : 'OFF'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">Entry Zone Distance</dt>
+                <dd className="font-mono-tabular text-[#F1F5F9]">
+                  {state.activeRules.riskDistance ?? 'Not set'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">Opening Price</dt>
+                <dd className="font-mono-tabular text-[#F1F5F9]">
+                  {state.activeRules.openingPrice ?? 'Not set'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">Lot Size Rule</dt>
+                <dd className="font-mono-tabular text-[#F1F5F9]">
+                  {state.activeRules.defaultLotSize ?? 'Not set'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-[#94A3B8]">Prop Firm Mode</dt>
+                <dd className="font-mono-tabular text-[#F1F5F9]">
+                  {state.activeRules.propFirmModeEnabled ? 'ON' : 'OFF'}
+                </dd>
+              </div>
             </dl>
 
-            {state.pendingRules && (
-              <div className="rounded-lg bg-[#1F1A12] border border-[#FFAB40]/35 px-4 py-3 text-xs text-[#FFAB40]">
-                Pending - Applies Tomorrow ({state.pendingRules.effectiveDateSast} SAST): Risk $
-                {state.pendingRules.propRiskUsd}, {state.pendingRules.countdownMinutes}:00 timer,
-                London {state.pendingRules.londonStart}-{state.pendingRules.londonEnd}, NY{' '}
-                {state.pendingRules.newYorkStart}-{state.pendingRules.newYorkEnd}.
+            {Object.values(state.pendingTier2Items).length > 0 && (
+              <div className="rounded-lg bg-[#1F1A12] border border-[#FFAB40]/35 px-4 py-3 text-xs text-[#FFAB40] space-y-1">
+                {Object.values(state.pendingTier2Items).map((item) =>
+                  item ? (
+                    <div key={item.key}>
+                      Pending {item.label}: {item.displayValue} | Applies: {item.appliesLabelSast}
+                    </div>
+                  ) : null
+                )}
+              </div>
+            )}
+            {state.pendingSessionTimes && (
+              <div className="rounded-lg bg-[#1F1A12] border border-[#FF4D4F]/35 px-4 py-3 text-xs text-[#FFAB40]">
+                Pending Session Times: London {state.pendingSessionTimes.londonStart}-{state.pendingSessionTimes.londonEnd}, NY{' '}
+                {state.pendingSessionTimes.newYorkStart}-{state.pendingSessionTimes.newYorkEnd} | Applies:{' '}
+                {state.pendingSessionTimes.appliesLabelSast}.
               </div>
             )}
 

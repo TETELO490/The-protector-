@@ -1,4 +1,4 @@
-export type AppView = 'home' | 'live' | 'settings' | 'guard' | 'setup';
+export type AppView = 'home' | 'live' | 'fomo' | 'settings' | 'guard' | 'setup';
 
 export type SessionType = 'LONDON' | 'NEW_YORK' | 'CLOSED';
 
@@ -9,19 +9,52 @@ export type BypassRequestType =
   | 'DISABLE_ACCESSIBILITY'
   | 'FORCE_STOP'
   | 'CLEAR_DATA'
-  | 'RULE_CHANGE'
+  | 'SESSION_TIMES'
   | 'TIME_CHANGE';
+
+export type GuardControlKey =
+  | 'UNINSTALL'
+  | 'DISABLE_ACCESSIBILITY'
+  | 'FORCE_STOP'
+  | 'CLEAR_DATA'
+  | 'TIME_CHANGE';
+
+export const GUARD_CONTROL_KEYS: GuardControlKey[] = [
+  'UNINSTALL',
+  'DISABLE_ACCESSIBILITY',
+  'FORCE_STOP',
+  'CLEAR_DATA',
+  'TIME_CHANGE',
+];
 
 export const BYPASS_REQUEST_META: Record<
   BypassRequestType,
-  { label: string; requiredKeyword: 'UNINSTALL' | 'CONFIRM' }
+  { label: string; description: string }
 > = {
-  UNINSTALL: { label: 'Uninstall App', requiredKeyword: 'UNINSTALL' },
-  DISABLE_ACCESSIBILITY: { label: 'Disable Accessibility', requiredKeyword: 'UNINSTALL' },
-  FORCE_STOP: { label: 'Force Stop', requiredKeyword: 'UNINSTALL' },
-  CLEAR_DATA: { label: 'Clear Data / Storage', requiredKeyword: 'UNINSTALL' },
-  RULE_CHANGE: { label: 'Rule Change', requiredKeyword: 'CONFIRM' },
-  TIME_CHANGE: { label: 'Time-Change Review', requiredKeyword: 'CONFIRM' },
+  UNINSTALL: {
+    label: 'Uninstall Protection',
+    description: 'Blocks uninstall confirmation & Device Admin deactivation pages.',
+  },
+  DISABLE_ACCESSIBILITY: {
+    label: 'Accessibility Disable Protection',
+    description: 'Blocks turning off The Protector Accessibility Service in Settings.',
+  },
+  FORCE_STOP: {
+    label: 'Force Stop Protection',
+    description: 'Blocks Android App Info Force Stop page for The Protector.',
+  },
+  CLEAR_DATA: {
+    label: 'Clear Data / Storage Protection',
+    description: 'Blocks Android App Info Clear Storage / Clear Data page.',
+  },
+  SESSION_TIMES: {
+    label: 'Session Times',
+    description: 'London and New York session windows (applies 24h after Save).',
+  },
+  TIME_CHANGE: {
+    label: 'Time-Change Lock Review',
+    description: 'Clears manual clock-tamper lock automatically 24h after Save.',
+  },
 };
 
 export const UNKNOWN_MT5_TEXT = 'UNKNOWN - Open MT5 Trade tab';
@@ -36,7 +69,59 @@ export interface RulesConfig {
   newYorkEnd: string;
   setupsPerSession: number;
   liveDepositsPerSession: number;
+  ratioFirstPct: number;
+  ratioSecondPct: number;
+  riskDistance: number | null;
+  openingPrice: number | null;
+  defaultLotSize: number | null;
+  propFirmModeEnabled: boolean;
   effectiveDateSast: string;
+  effectiveEpochMs: number;
+}
+
+export type Tier2FieldKey =
+  | 'ratio'
+  | 'openingPrice'
+  | 'riskDistance'
+  | 'setupsPerSession'
+  | 'defaultLotSize'
+  | 'propRiskUsd'
+  | 'countdownMinutes'
+  | 'liveDepositsPerSession'
+  | 'propFirmModeEnabled';
+
+export interface PendingTier2Item {
+  key: Tier2FieldKey;
+  label: string;
+  displayValue: string;
+  /** Encoded value: for 'ratio' uses ratioFirstPct number; booleans for propFirmModeEnabled; number|null for rest. */
+  value: number | boolean | null;
+  savedAtEpochMs: number;
+  savedAtSast: string;
+  appliesAtEpochMs: number;
+  appliesDateSast: string;
+  appliesLabelSast: string;
+}
+
+export interface PendingSessionTimes {
+  londonStart: string;
+  londonEnd: string;
+  newYorkStart: string;
+  newYorkEnd: string;
+  savedAtEpochMs: number;
+  savedAtSast: string;
+  appliesAtEpochMs: number;
+  appliesLabelSast: string;
+}
+
+export interface GuardControlState {
+  key: GuardControlKey;
+  active: boolean;
+  pendingOff: boolean;
+  savedAtEpochMs: number;
+  savedAtSast: string;
+  appliesAtEpochMs: number;
+  appliesLabelSast: string;
 }
 
 export interface PermissionChecklist {
@@ -53,7 +138,17 @@ export interface EventLogEntry {
   id: string;
   timestampEpochMs: number;
   dateTimeSast: string;
-  category: 'SYSTEM' | 'RULES' | 'MODE' | 'SECURITY' | 'PERMISSION' | 'ANTI_BYPASS' | 'TAMPER';
+  category:
+    | 'SYSTEM'
+    | 'RULES'
+    | 'MODE'
+    | 'SECURITY'
+    | 'PERMISSION'
+    | 'ANTI_BYPASS'
+    | 'TAMPER'
+    | 'TIER 1'
+    | 'TIER 2'
+    | 'FOMO';
   message: string;
 }
 
@@ -63,12 +158,16 @@ export interface PersistedProtectorState {
   sessionKey: string;
   accountMode: AccountMode;
   activeRules: RulesConfig;
-  pendingRules: RulesConfig | null;
-  uninstallRequestActive: boolean;
-  uninstallRequestType: BypassRequestType;
-  uninstallTargetEpochMs: number;
-  unlockWindowActive: boolean;
-  unlockWindowEndEpochMs: number;
+  pendingTier2Items: Partial<Record<Tier2FieldKey, PendingTier2Item>>;
+  pendingSessionTimes: PendingSessionTimes | null;
+  guardControls: Record<GuardControlKey, GuardControlState>;
+  fomoProtectionEnabled: boolean;
+  fomoPendingOff: boolean;
+  fomoSavedAtEpochMs: number;
+  fomoSavedAtSast: string;
+  fomoPendingOffDateSast: string;
+  fomoPendingOffEpochMs: number;
+  fomoPendingOffLabelSast: string;
   timeTamperDetected: boolean;
   timeTamperReason: string;
   events: EventLogEntry[];

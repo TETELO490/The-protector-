@@ -17,8 +17,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -34,8 +32,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.theprotector.mt5.data.db.EventLogEntity
 import com.theprotector.mt5.data.model.BypassRequestType
+import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
+import com.theprotector.mt5.data.model.GuardControlState
 import com.theprotector.mt5.data.model.ProtectorUiState
 import com.theprotector.mt5.domain.SessionClock
+import com.theprotector.mt5.license.SubscriptionState
 import com.theprotector.mt5.ui.theme.BorderSubtle
 import com.theprotector.mt5.ui.theme.DangerRed
 import com.theprotector.mt5.ui.theme.EmberAmber
@@ -50,20 +51,17 @@ import com.theprotector.mt5.util.PermissionChecker
 fun ProtectionScreen(
     state: ProtectorUiState,
     events: List<EventLogEntity>,
+    subscription: SubscriptionState,
+    onOpenSubscription: () -> Unit,
     onOpenPermissions: () -> Unit,
-    onSyncNetworkTime: () -> Unit,
-    onStartAntiBypassRequest: (BypassRequestType) -> Unit,
-    onConfirmSecondStep: (String, (Boolean, String) -> Unit) -> Unit,
-    onClearTamperFlag: () -> Unit,
-    onCancelAntiBypass: () -> Unit
+    onSyncNetworkTime: ((Boolean) -> Unit) -> Unit,
+    onSaveGuardProtection: (BypassRequestType, Boolean, (Boolean, String) -> Unit) -> Unit,
+    onCancelPendingGuardProtection: (BypassRequestType) -> Unit
 ) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
-    val unlock = state.uninstallLock
-
-    var selectedRequestType by remember { mutableStateOf(BypassRequestType.UNINSTALL) }
-    var confirmationText by remember { mutableStateOf("") }
-    var confirmFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var syncFeedback by remember { mutableStateOf("") }
+    var lastGuardFeedback by remember { mutableStateOf<Map<BypassRequestType, String>>(emptyMap()) }
 
     Column(
         modifier = Modifier
@@ -78,6 +76,48 @@ fun ProtectionScreen(
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
+        Text(
+            text = "No unlock windows and no confirmation step. Turning protection ON applies immediately. Saving protection OFF starts a 24-hour countdown and applies automatically when it hits 00:00:00.",
+            color = TextSecondary,
+            fontSize = 12.sp
+        )
+
+        // Subscription Status card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, if (subscription.isActive) SafeGreen.copy(alpha = 0.6f) else DangerRed.copy(alpha = 0.7f))
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("OFFLINE SUBSCRIPTION", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                InfoRow("Device Code", subscription.deviceCode.ifBlank { "PRT-XXXXXX" }, EmberAmber)
+                InfoRow(
+                    "Plan",
+                    if (subscription.planDays > 0) "${subscription.planDays} Days" else "Inactive",
+                    if (subscription.isActive) SafeGreen else DangerRed
+                )
+                InfoRow(
+                    "Expires (SAST)",
+                    if (subscription.expiryEpochMs > 0L) SessionClock.formatDateTimeSast(subscription.expiryEpochMs) else "Not activated",
+                    TextPrimary
+                )
+                InfoRow(
+                    "Days Remaining",
+                    if (subscription.isActive) "${subscription.daysRemaining}" else "0",
+                    if (subscription.isActive) SafeGreen else DangerRed
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                OutlinedButton(
+                    onClick = onOpenSubscription,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, FlameOrange)
+                ) {
+                    Text("MANAGE / RENEW SUBSCRIPTION", color = FlameOrange, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
 
         // Integrity & Network Time card
         Card(
@@ -88,39 +128,14 @@ fun ProtectionScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("SECURITY & TIME INTEGRITY", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                InfoRow(
-                    "Accessibility Service",
-                    if (state.permissions.accessibilityEnabled) "ON" else "OFF",
-                    if (state.permissions.accessibilityEnabled) SafeGreen else DangerRed
-                )
-                InfoRow(
-                    "Overlay Permission",
-                    if (state.permissions.overlayGranted) "ON" else "OFF",
-                    if (state.permissions.overlayGranted) SafeGreen else DangerRed
-                )
-                InfoRow(
-                    "Device Admin",
-                    if (state.permissions.deviceAdminEnabled) "ACTIVE" else "OFF",
-                    if (state.permissions.deviceAdminEnabled) SafeGreen else EmberAmber
-                )
-                InfoRow(
-                    "Network UTC Time",
-                    if (state.timeIntegrity.networkTimeSynced) state.timeIntegrity.networkSource else "Not synced",
-                    if (state.timeIntegrity.networkTimeSynced) SafeGreen else EmberAmber
-                )
-                InfoRow(
-                    "Clock Integrity",
-                    if (state.timeIntegrity.tamperDetected) "TAMPER LOCKED" else "VERIFIED",
-                    if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen
-                )
+                InfoRow("Accessibility Service", if (state.permissions.accessibilityEnabled) "ON" else "OFF", if (state.permissions.accessibilityEnabled) SafeGreen else DangerRed)
+                InfoRow("Overlay Permission", if (state.permissions.overlayGranted) "ON" else "OFF", if (state.permissions.overlayGranted) SafeGreen else DangerRed)
+                InfoRow("Device Admin", if (state.permissions.deviceAdminEnabled) "ACTIVE" else "OFF", if (state.permissions.deviceAdminEnabled) SafeGreen else EmberAmber)
+                InfoRow("Network UTC Time", if (state.timeIntegrity.networkTimeSynced) state.timeIntegrity.networkSource else "Not synced", if (state.timeIntegrity.networkTimeSynced) SafeGreen else EmberAmber)
+                InfoRow("Clock Integrity", if (state.timeIntegrity.tamperDetected) "TAMPER LOCKED" else "VERIFIED", if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen)
                 if (state.timeIntegrity.tamperDetected && state.timeIntegrity.lastReason.isNotBlank()) {
-                    Text(
-                        text = state.timeIntegrity.lastReason,
-                        color = DangerRed,
-                        fontSize = 12.sp
-                    )
+                    Text(text = state.timeIntegrity.lastReason, color = DangerRed, fontSize = 12.sp)
                 }
-                Spacer(modifier = Modifier.height(4.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onOpenPermissions,
@@ -131,7 +146,12 @@ fun ProtectionScreen(
                         Text("CHECKLIST", color = FlameOrange, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        onClick = onSyncNetworkTime,
+                        onClick = {
+                            syncFeedback = "Syncing UTC..."
+                            onSyncNetworkTime { ok ->
+                                syncFeedback = if (ok) "UTC synced." else "Offline — monotonic anchor active."
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, BorderSubtle)
@@ -139,185 +159,117 @@ fun ProtectionScreen(
                         Text("SYNC UTC", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
+                if (syncFeedback.isNotBlank()) {
+                    Text(text = syncFeedback, color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
 
-        // 24-hour anti-bypass + second confirmation + 5-minute window card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-            border = BorderStroke(
-                1.dp,
-                when {
-                    unlock.unlockWindowActive -> EmberAmber
-                    unlock.requestActive -> DangerRed.copy(alpha = 0.7f)
-                    else -> BorderSubtle
-                }
-            )
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("ANTI-BYPASS — 24H DELAY + 5 MIN WINDOW", color = DangerRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    text = "Uninstall, disable Accessibility, Force Stop, Clear Data, rule changes, and time-change bypass all require a 24h request inside this app. During the timer, Accessibility blocks Settings pages for The Protector.",
-                    color = TextSecondary,
-                    fontSize = 12.sp
-                )
+        // Tier 1 Protection Controls (direct Save -> auto-apply 24h after Save)
+        Text(
+            text = "TIER 1 PROTECTION CONTROLS (AUTO-APPLIES 24H AFTER SAVE)",
+            color = DangerRed,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
 
-                when {
-                    // Stage 1: No active request
-                    !unlock.requestActive && !unlock.unlockWindowActive -> {
-                        Text("Select Request Type:", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        BypassRequestType.entries.chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                pair.forEach { reqType ->
-                                    val selected = selectedRequestType == reqType
-                                    OutlinedButton(
-                                        onClick = { selectedRequestType = reqType },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        border = BorderStroke(1.dp, if (selected) FlameOrange else BorderSubtle)
-                                    ) {
-                                        Text(
-                                            text = reqType.label,
-                                            color = if (selected) EmberAmber else TextSecondary,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    }
-                                }
-                                if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
-                            }
+        GUARD_CONTROL_TYPES.forEach { type ->
+            val ctrl = state.guardControls[type] ?: GuardControlState(type = type, active = true)
+            val isTimeChange = type == BypassRequestType.TIME_CHANGE
+            val activeLabel = when {
+                isTimeChange -> if (state.timeIntegrity.tamperDetected) "LOCKED" else "VERIFIED"
+                ctrl.active -> "ON"
+                else -> "OFF"
+            }
+            val activeColor = when {
+                isTimeChange -> if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen
+                ctrl.active -> SafeGreen
+                else -> TextSecondary
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = BorderStroke(1.dp, if (ctrl.pendingOff) EmberAmber else BorderSubtle)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(type.label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(type.description, color = TextSecondary, fontSize = 11.sp)
+                    Text("Active: $activeLabel", color = activeColor, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+
+                    if (ctrl.pendingOff) {
+                        Text(
+                            text = "Pending: ${if (isTimeChange) "CLEARED" else "OFF"} | Applies: ${ctrl.appliesLabelSast} (${SessionClock.formatCountdown(ctrl.remainingSeconds)} left)",
+                            color = EmberAmber,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onCancelPendingGuardProtection(type)
+                                lastGuardFeedback = lastGuardFeedback + (type to "Cancelled pending change — Active stays $activeLabel.")
+                            },
+                            modifier = Modifier.fillMaxWidth().height(38.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SafeGreen)
+                        ) {
+                            Text("CANCEL PENDING", color = SafeGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
+                    }
 
+                    lastGuardFeedback[type]?.let { msg ->
+                        Text(msg, color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    if (!isTimeChange && !ctrl.active) {
                         Button(
                             onClick = {
-                                confirmFeedback = null
-                                confirmationText = ""
-                                onStartAntiBypassRequest(selectedRequestType)
+                                onSaveGuardProtection(type, true) { _, msg ->
+                                    lastGuardFeedback = lastGuardFeedback + (type to msg)
+                                }
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().height(42.dp),
                             shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = DangerRed.copy(alpha = 0.9f))
+                            colors = ButtonDefaults.buttonColors(containerColor = SafeGreen)
+                        ) {
+                            Text("TURN ON (NOW)", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if ((!isTimeChange && ctrl.active) || (isTimeChange && state.timeIntegrity.tamperDetected)) {
+                        Button(
+                            onClick = {
+                                onSaveGuardProtection(type, false) { _, msg ->
+                                    lastGuardFeedback = lastGuardFeedback + (type to msg)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(42.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
                         ) {
                             Text(
-                                "Start 24h Request (${selectedRequestType.label})",
+                                text = when {
+                                    ctrl.pendingOff -> "SAVE & RESTART 24H TIMER"
+                                    isTimeChange -> "SAVE CLEAR TAMPER LOCK (+24H)"
+                                    else -> "SAVE OFF (+24H)"
+                                },
                                 color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
 
-                    // Stage 2: Waiting inside 24h timer
-                    unlock.requestActive && !unlock.awaitSecondConfirmation -> {
-                        Text(
-                            text = "REQUEST: ${unlock.requestType.label.uppercase()}",
-                            color = DangerRed,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "TIME REMAINING: ${SessionClock.formatCountdown(unlock.remainingSeconds)}",
-                            color = EmberAmber,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            text = "Protection stays fully active. Settings pages for The Protector (Force Stop, Clear Data, Uninstall, Accessibility, Device Admin) are blocked with this timer.",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-                        OutlinedButton(
-                            onClick = onCancelAntiBypass,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, SafeGreen)
-                        ) {
-                            Text("CANCEL REQUEST & KEEP PROTECTION ON", color = SafeGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-
-                    // Stage 3: 24h finished -> Require typed second confirmation ("UNINSTALL" or "CONFIRM")
-                    unlock.awaitSecondConfirmation -> {
-                        val expected = unlock.requestType.requiredKeyword
-                        Text(
-                            text = "24 HOURS COMPLETE — SECOND CONFIRMATION",
-                            color = EmberAmber,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Type $expected exactly in capital letters to unlock a strict 5-minute window for ${unlock.requestType.label}.",
-                            color = TextPrimary,
-                            fontSize = 12.sp
-                        )
-                        OutlinedTextField(
-                            value = confirmationText,
-                            onValueChange = { confirmationText = it },
-                            label = { Text("Type $expected", fontSize = 12.sp) },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary,
-                                focusedBorderColor = FlameOrange,
-                                unfocusedBorderColor = BorderSubtle
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        confirmFeedback?.let { (ok, msg) ->
-                            Text(msg, color = if (ok) SafeGreen else DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Button(
-                            onClick = {
-                                onConfirmSecondStep(confirmationText) { ok, msg ->
-                                    confirmFeedback = ok to msg
-                                    if (ok) confirmationText = ""
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
-                        ) {
-                            Text("CONFIRM & OPEN 5-MINUTE WINDOW", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = onCancelAntiBypass,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, SafeGreen)
-                        ) {
-                            Text("CANCEL & STAY PROTECTED", color = SafeGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-
-                    // Stage 4: Strict 5-minute unlocked window
-                    unlock.unlockWindowActive -> {
-                        Text(
-                            text = "5-MINUTE WINDOW ACTIVE (${unlock.requestType.label})",
-                            color = EmberAmber,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "WINDOW CLOSES IN: ${SessionClock.formatCountdown(unlock.windowRemainingSeconds)}",
-                            color = DangerRed,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
+                    if (type == BypassRequestType.UNINSTALL && !ctrl.active) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
+                            OutlinedButton(
                                 onClick = { PermissionChecker.removeDeviceAdmin(context) },
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                                border = BorderStroke(1.dp, DangerRed)
                             ) {
-                                Text("Disable Admin", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Disable Admin", color = DangerRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                             OutlinedButton(
                                 onClick = { PermissionChecker.openAppDetailsSettings(context) },
@@ -325,26 +277,8 @@ fun ProtectionScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(1.dp, DangerRed)
                             ) {
-                                Text("Open App Info", color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Open App Info", color = DangerRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
-                        }
-                        if (state.timeIntegrity.tamperDetected) {
-                            OutlinedButton(
-                                onClick = onClearTamperFlag,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, EmberAmber)
-                            ) {
-                                Text("CLEAR TIME-TAMPER LOCK (5M WINDOW)", color = EmberAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onCancelAntiBypass,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, SafeGreen)
-                        ) {
-                            Text("RE-LOCK NOW", color = SafeGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
@@ -352,7 +286,10 @@ fun ProtectionScreen(
         }
 
         // Real Event Log
-        Text("REAL EVENT LOG", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("REAL EVENT LOG", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("${events.size} recorded", color = TextSecondary, fontSize = 11.sp)
+        }
         if (events.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -360,12 +297,7 @@ fun ProtectionScreen(
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
                 border = BorderStroke(1.dp, BorderSubtle)
             ) {
-                Text(
-                    text = "No events logged yet.",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(16.dp)
-                )
+                Text(text = "No events logged yet.", color = TextSecondary, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
             }
         } else {
             events.forEach { ev ->
@@ -380,8 +312,9 @@ fun ProtectionScreen(
                             Text(
                                 ev.category,
                                 color = when (ev.category) {
-                                    "TAMPER", "ALERT", "LOCK", "ANTI_BYPASS" -> DangerRed
-                                    "RULES", "MONITOR" -> EmberAmber
+                                    "SECURITY", "TAMPER", "ALERT", "LOCK", "ANTI_BYPASS", "TIER 1" -> DangerRed
+                                    "RULES", "MONITOR", "TIER 2", "FOMO" -> EmberAmber
+                                    "LICENSE" -> SafeGreen
                                     else -> SafeGreen
                                 },
                                 fontWeight = FontWeight.Bold,

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Activity,
+  Crosshair,
   Home,
   Settings,
   Shield,
@@ -10,12 +11,14 @@ import { useProtectorStore } from './hooks/useProtectorStore';
 import { SetupView } from './components/SetupView';
 import { HomeView } from './components/HomeView';
 import { Mt5LiveView } from './components/Mt5LiveView';
+import { FomoView } from './components/FomoView';
 import { SettingsView } from './components/SettingsView';
 import { GuardView } from './components/GuardView';
 
 const NAV_ITEMS: { id: AppView; label: string; icon: typeof Home }[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'live', label: 'MT5 Live', icon: Activity },
+  { id: 'fomo', label: 'FOMO', icon: Crosshair },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'guard', label: 'Guard', icon: Shield },
 ];
@@ -114,27 +117,37 @@ export default function App() {
 
         {view === 'live' && <Mt5LiveView state={store.state} />}
 
+        {view === 'fomo' && (
+          <FomoView
+            state={store.state}
+            trustedNowMs={store.trustedNowMs}
+            onSetFomoProtection={store.setFomoProtection}
+            onCancelPendingFomoOff={store.cancelPendingFomoOff}
+            onSaveTier2Setting={store.saveTier2Setting}
+            onCancelPendingTier2Setting={store.cancelPendingTier2Setting}
+          />
+        )}
+
         {view === 'settings' && (
           <SettingsView
             state={store.state}
-            sessionEval={store.sessionEval}
-            onSavePendingRules={store.savePendingRules}
+            trustedNowMs={store.trustedNowMs}
+            onSaveTier2Setting={store.saveTier2Setting}
+            onCancelPendingTier2Setting={store.cancelPendingTier2Setting}
+            onSaveSessionTimes={store.saveSessionTimes}
+            onCancelPendingSessionTimes={store.cancelPendingSessionTimes}
           />
         )}
 
         {view === 'guard' && (
           <GuardView
             state={store.state}
+            trustedNowMs={store.trustedNowMs}
             networkSynced={store.networkSynced}
             networkSource={store.networkSource}
-            uninstallRemainingSeconds={store.uninstallRemainingSeconds}
-            awaitSecondConfirmation={store.awaitSecondConfirmation}
-            windowRemainingSeconds={store.windowRemainingSeconds}
             onSyncNetworkUtc={store.syncNetworkUtc}
-            onStartAntiBypassRequest={store.startAntiBypassRequest}
-            onConfirmSecondStep={store.confirmSecondStepAndOpen5MinWindow}
-            onClearTamperFlag={store.clearTamperFlagDuringUnlockWindow}
-            onCancelAntiBypass={store.cancelAntiBypass}
+            onSaveGuardProtection={store.saveGuardProtection}
+            onCancelPendingGuardProtection={store.cancelPendingGuardProtection}
             onOpenSetup={() => navigate('setup')}
           />
         )}
@@ -155,7 +168,7 @@ export default function App() {
       </main>
 
       {/* Mobile Bottom Tab Bar (Thumb Zone Navigation) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0C0E12]/95 backdrop-blur-md border-t border-[#283040] grid grid-cols-4 items-center">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0C0E12]/95 backdrop-blur-md border-t border-[#283040] grid grid-cols-5 items-center">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = view === item.id;

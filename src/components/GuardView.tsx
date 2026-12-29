@@ -1,52 +1,34 @@
 import { useState } from 'react';
 import {
   BYPASS_REQUEST_META,
-  BypassRequestType,
+  GUARD_CONTROL_KEYS,
+  GuardControlKey,
   PersistedProtectorState,
 } from '../types';
 import { formatCountdown } from '../utils/sastClock';
 
 interface GuardViewProps {
   state: PersistedProtectorState;
+  trustedNowMs: number;
   networkSynced: boolean;
   networkSource: string;
-  uninstallRemainingSeconds: number;
-  awaitSecondConfirmation: boolean;
-  windowRemainingSeconds: number;
   onSyncNetworkUtc: () => Promise<boolean>;
-  onStartAntiBypassRequest: (type: BypassRequestType) => void;
-  onConfirmSecondStep: (typedText: string) => { ok: boolean; message: string };
-  onClearTamperFlag: () => void;
-  onCancelAntiBypass: () => void;
+  onSaveGuardProtection: (key: GuardControlKey, turnOn: boolean) => { ok: boolean; message: string };
+  onCancelPendingGuardProtection: (key: GuardControlKey) => void;
   onOpenSetup: () => void;
 }
 
-const REQUEST_TYPES: BypassRequestType[] = [
-  'UNINSTALL',
-  'DISABLE_ACCESSIBILITY',
-  'FORCE_STOP',
-  'CLEAR_DATA',
-  'RULE_CHANGE',
-  'TIME_CHANGE',
-];
-
 export function GuardView({
   state,
+  trustedNowMs,
   networkSynced,
   networkSource,
-  uninstallRemainingSeconds,
-  awaitSecondConfirmation,
-  windowRemainingSeconds,
   onSyncNetworkUtc,
-  onStartAntiBypassRequest,
-  onConfirmSecondStep,
-  onClearTamperFlag,
-  onCancelAntiBypass,
+  onSaveGuardProtection,
+  onCancelPendingGuardProtection,
   onOpenSetup,
 }: GuardViewProps) {
-  const [selectedType, setSelectedType] = useState<BypassRequestType>('UNINSTALL');
-  const [typedConfirm, setTypedConfirm] = useState('');
-  const [confirmFeedback, setConfirmFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [feedbackMap, setFeedbackMap] = useState<Partial<Record<GuardControlKey, string>>>({});
   const [syncMessage, setSyncMessage] = useState('');
 
   const handleSync = async () => {
@@ -63,7 +45,7 @@ export function GuardView({
           Anti-Bypass &amp; Security
         </h1>
         <p className="text-sm text-[#CBD5E1] max-w-2xl leading-relaxed">
-          Uninstall, disable Accessibility, Force Stop, Clear Data, rule changes, and time-change bypass all require a 24-hour request inside this app, followed by typing UNINSTALL / CONFIRM to open a strict 5-minute window.
+          No unlock windows and no confirmation step. Turning a protection ON applies immediately. Saving a protection OFF starts a 24-hour countdown and applies automatically when it reaches 00:00:00.
         </p>
       </div>
 
@@ -130,156 +112,113 @@ export function GuardView({
           </div>
         </section>
 
-        {/* 24h Anti-Bypass Delay + Typed Second Confirmation + 5m Window */}
-        <section
-          className={`rounded-xl bg-[#090B0F]/56 backdrop-blur-[2px] border p-6 space-y-4 ${
-            state.unlockWindowActive
-              ? 'border-[#FFAB40]/60'
-              : state.uninstallRequestActive
-                ? 'border-[#FF4D4F]/60'
-                : 'border-[#332D22]'
-          }`}
-        >
-          <div className="border-b border-[#283040] pb-3">
-            <h2 className="text-base font-semibold text-[#F1F5F9]">
-              24-Hour Anti-Bypass Request
+        {/* Tier 1 Protection Controls (Direct Save -> Auto-apply 24h after Save) */}
+        <section className="rounded-xl bg-[#090B0F]/56 backdrop-blur-[2px] border border-[#FF4D4F]/45 p-6 space-y-4">
+          <div className="border-b border-[#283040] pb-3 space-y-1">
+            <h2 className="text-base font-semibold text-[#FF4D4F]">
+              Tier 1 Protection Controls (24h after Save)
             </h2>
+            <p className="text-xs text-[#CBD5E1]">
+              Protection stays fully active during the 24h countdown and changes automatically when due.
+            </p>
           </div>
 
-          {!state.uninstallRequestActive && !state.unlockWindowActive && (
-            <div className="space-y-4">
-              <p className="text-xs text-[#CBD5E1] leading-relaxed">
-                Select what you want to request. Protection stays fully active during the 24-hour wait, and Accessibility blocks Android Settings pages for The Protector (Force Stop, Clear Data, Uninstall, Accessibility, Device Admin).
-              </p>
+          <div className="space-y-3">
+            {GUARD_CONTROL_KEYS.map((key) => {
+              const ctrl = state.guardControls[key];
+              const meta = BYPASS_REQUEST_META[key];
+              const isTimeChange = key === 'TIME_CHANGE';
+              const remSec = ctrl.pendingOff
+                ? Math.max(0, Math.ceil((ctrl.appliesAtEpochMs - trustedNowMs) / 1000))
+                : 0;
+              const activeLabel = isTimeChange
+                ? state.timeTamperDetected
+                  ? 'LOCKED'
+                  : 'VERIFIED'
+                : ctrl.active
+                  ? 'ON'
+                  : 'OFF';
+              const activeColor = isTimeChange
+                ? state.timeTamperDetected
+                  ? 'text-[#FF4D4F]'
+                  : 'text-[#2ECC71]'
+                : ctrl.active
+                  ? 'text-[#2ECC71]'
+                  : 'text-[#94A3B8]';
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {REQUEST_TYPES.map((rt) => {
-                  const active = selectedType === rt;
-                  return (
-                    <button
-                      key={rt}
-                      type="button"
-                      onClick={() => setSelectedType(rt)}
-                      className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-[#FF5722]/20 border-[#FF5722] text-[#FFAB40]'
-                          : 'bg-[#0C0E12]/70 border-[#283040] text-[#CBD5E1] hover:border-[#64748B]'
-                      }`}
-                    >
-                      {BYPASS_REQUEST_META[rt].label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmFeedback(null);
-                  setTypedConfirm('');
-                  onStartAntiBypassRequest(selectedType);
-                }}
-                className="min-h-[48px] w-full px-5 py-2.5 rounded-lg bg-[#B71C1C] text-white text-sm font-semibold hover:bg-[#C62828] transition-colors cursor-pointer"
-              >
-                Start 24h Request ({BYPASS_REQUEST_META[selectedType].label})
-              </button>
-            </div>
-          )}
-
-          {state.uninstallRequestActive && !awaitSecondConfirmation && (
-            <div className="space-y-4 pt-1">
-              <div className="text-xs font-semibold text-[#FF4D4F]">
-                Active request: {BYPASS_REQUEST_META[state.uninstallRequestType].label}
-              </div>
-              <div className="space-y-1">
-                <span className="text-xs text-[#CBD5E1]">Time remaining (monotonic UTC)</span>
-                <div className="text-3xl font-bold font-mono-tabular text-[#FFAB40]">
-                  {formatCountdown(uninstallRemainingSeconds)}
-                </div>
-              </div>
-              <p className="text-xs text-[#CBD5E1] leading-relaxed">
-                Protection stays fully active. On Android, Accessibility blocks Settings pages for The Protector (App Info, Force Stop, Clear Data, Uninstall, Accessibility, Device Admin) and shows this remaining countdown.
-              </p>
-              <button
-                type="button"
-                onClick={onCancelAntiBypass}
-                className="min-h-[44px] w-full px-4 py-2 rounded-lg bg-[#1B202B] border border-[#2ECC71]/50 text-[#2ECC71] text-sm font-semibold hover:bg-[#2ECC71]/10 transition-colors cursor-pointer"
-              >
-                Cancel Request and Keep Protection ON
-              </button>
-            </div>
-          )}
-
-          {awaitSecondConfirmation && (
-            <div className="space-y-4 pt-1">
-              <div className="text-xs font-semibold text-[#FFAB40]">
-                24 hours complete — Second confirmation required
-              </div>
-              <p className="text-xs text-[#CBD5E1]">
-                Type <strong className="font-mono text-white">{BYPASS_REQUEST_META[state.uninstallRequestType].requiredKeyword}</strong> exactly in capital letters to unlock a strict 5-minute window.
-              </p>
-              <input
-                type="text"
-                value={typedConfirm}
-                onChange={(e) => setTypedConfirm(e.target.value)}
-                placeholder={`Type ${BYPASS_REQUEST_META[state.uninstallRequestType].requiredKeyword}`}
-                className="w-full min-h-[44px] rounded-lg bg-[#0C0E12] border border-[#332D22] px-3 text-sm font-mono text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
-              />
-              {confirmFeedback && (
-                <p className={`text-xs font-medium ${confirmFeedback.ok ? 'text-[#2ECC71]' : 'text-[#FF4D4F]'}`}>
-                  {confirmFeedback.message}
-                </p>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  const res = onConfirmSecondStep(typedConfirm);
-                  setConfirmFeedback(res);
-                  if (res.ok) setTypedConfirm('');
-                }}
-                className="min-h-[48px] w-full px-4 py-2.5 rounded-lg bg-[#FF5722] text-white text-sm font-semibold hover:bg-[#F4511E] transition-colors cursor-pointer"
-              >
-                Confirm and Open 5-Minute Window
-              </button>
-              <button
-                type="button"
-                onClick={onCancelAntiBypass}
-                className="min-h-[44px] w-full px-4 py-2 rounded-lg bg-[#1B202B] border border-[#2ECC71]/50 text-[#2ECC71] text-sm font-semibold hover:bg-[#2ECC71]/10 transition-colors cursor-pointer"
-              >
-                Cancel and Stay Protected
-              </button>
-            </div>
-          )}
-
-          {state.unlockWindowActive && (
-            <div className="space-y-4 pt-1">
-              <div className="text-xs font-semibold text-[#FFAB40]">
-                5-minute window active ({BYPASS_REQUEST_META[state.uninstallRequestType].label})
-              </div>
-              <div className="text-3xl font-bold font-mono-tabular text-[#FF4D4F]">
-                {formatCountdown(windowRemainingSeconds)}
-              </div>
-              <p className="text-xs text-[#CBD5E1]">
-                Window closes automatically at 0:00 and full protection re-locks immediately.
-              </p>
-              {state.timeTamperDetected && (
-                <button
-                  type="button"
-                  onClick={onClearTamperFlag}
-                  className="min-h-[44px] w-full px-4 py-2 rounded-lg bg-[#1B202B] border border-[#FFAB40]/60 text-[#FFAB40] text-sm font-semibold hover:bg-[#FFAB40]/10 transition-colors cursor-pointer"
+              return (
+                <div
+                  key={key}
+                  className="rounded-lg bg-[#0C0E12]/75 border border-[#283040] p-4 space-y-2.5"
                 >
-                  Clear Time-Tamper Lock (5m Window)
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onCancelAntiBypass}
-                className="min-h-[44px] w-full px-4 py-2 rounded-lg bg-[#1B202B] border border-[#2ECC71]/50 text-[#2ECC71] text-sm font-semibold hover:bg-[#2ECC71]/10 transition-colors cursor-pointer"
-              >
-                Re-lock Protection Now
-              </button>
-            </div>
-          )}
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-semibold text-[#F1F5F9]">{meta.label}</div>
+                    <p className="text-[11px] text-[#94A3B8]">{meta.description}</p>
+                    <div className={`text-xs font-mono-tabular font-semibold ${activeColor}`}>
+                      Active: {activeLabel}
+                    </div>
+                  </div>
+
+                  {ctrl.pendingOff && (
+                    <div className="rounded-md bg-[#1F1A12] border border-[#FFAB40]/45 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <span className="text-xs font-mono-tabular text-[#FFAB40]">
+                        Pending: {isTimeChange ? 'CLEARED' : 'OFF'} | Applies: {ctrl.appliesLabelSast} ({formatCountdown(remSec)} left)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onCancelPendingGuardProtection(key);
+                          setFeedbackMap((prev) => ({
+                            ...prev,
+                            [key]: `Cancelled pending change — Active stays ${activeLabel}.`,
+                          }));
+                        }}
+                        className="px-3 py-1.5 rounded-md bg-[#1B202B] border border-[#2ECC71]/60 text-[#2ECC71] text-[11px] font-bold hover:bg-[#2ECC71]/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Cancel Pending
+                      </button>
+                    </div>
+                  )}
+
+                  {feedbackMap[key] && (
+                    <p className="text-xs text-[#FFAB40]">{feedbackMap[key]}</p>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    {!isTimeChange && !ctrl.active && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = onSaveGuardProtection(key, true);
+                          setFeedbackMap((prev) => ({ ...prev, [key]: res.message }));
+                        }}
+                        className="min-h-[38px] px-4 py-1.5 rounded-lg bg-[#2ECC71] text-black text-xs font-bold hover:bg-[#27AE60] transition-colors cursor-pointer"
+                      >
+                        Turn ON (Now)
+                      </button>
+                    )}
+
+                    {(!isTimeChange && ctrl.active) || (isTimeChange && state.timeTamperDetected) ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = onSaveGuardProtection(key, false);
+                          setFeedbackMap((prev) => ({ ...prev, [key]: res.message }));
+                        }}
+                        className="min-h-[38px] px-4 py-1.5 rounded-lg bg-[#B71C1C] text-white text-xs font-semibold hover:bg-[#C62828] transition-colors cursor-pointer"
+                      >
+                        {ctrl.pendingOff
+                          ? 'Save & Restart 24h Timer'
+                          : isTimeChange
+                            ? 'Save Clear Tamper Lock (+24h)'
+                            : 'Save OFF (+24h)'}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
       </div>
 
@@ -292,7 +231,7 @@ export function GuardView({
 
         {state.events.length === 0 ? (
           <p className="text-sm text-[#CBD5E1] py-2">
-            No events logged yet. Anti-bypass requests, tamper attempts, and rule updates are recorded here.
+            No events logged yet. All saves, cancellations, tamper attempts, and activations are recorded here.
           </p>
         ) : (
           <div className="divide-y divide-[#283040]">
@@ -304,9 +243,12 @@ export function GuardView({
                 <div className="space-y-0.5">
                   <span
                     className={`text-xs font-semibold mr-2 ${
-                      ev.category === 'SECURITY' || ev.category === 'TAMPER' || ev.category === 'ANTI_BYPASS'
+                      ev.category === 'SECURITY' ||
+                      ev.category === 'TAMPER' ||
+                      ev.category === 'ANTI_BYPASS' ||
+                      ev.category === 'TIER 1'
                         ? 'text-[#FF4D4F]'
-                        : ev.category === 'RULES'
+                        : ev.category === 'RULES' || ev.category === 'TIER 2' || ev.category === 'FOMO'
                           ? 'text-[#FFAB40]'
                           : 'text-[#2ECC71]'
                     }`}

@@ -32,14 +32,72 @@ enum class OverlayType {
     PROP_SECOND_SETUP_BLOCK
 }
 
-enum class BypassRequestType(val label: String, val requiredKeyword: String) {
-    UNINSTALL("Uninstall App", "UNINSTALL"),
-    DISABLE_ACCESSIBILITY("Disable Accessibility", "UNINSTALL"),
-    FORCE_STOP("Force Stop", "UNINSTALL"),
-    CLEAR_DATA("Clear Data / Storage", "UNINSTALL"),
-    RULE_CHANGE("Rule Change", "CONFIRM"),
-    TIME_CHANGE("Time-Change Review", "CONFIRM")
+enum class BypassRequestType(val label: String, val description: String) {
+    UNINSTALL("Uninstall Protection", "Blocks uninstall confirmation & Device Admin deactivation pages."),
+    DISABLE_ACCESSIBILITY("Accessibility Disable Protection", "Blocks turning off Accessibility Service in Settings."),
+    FORCE_STOP("Force Stop Protection", "Blocks App Info Force Stop page for The Protector."),
+    CLEAR_DATA("Clear Data / Storage Protection", "Blocks App Info Clear Storage / Clear Data page."),
+    SESSION_TIMES("Session Times", "London and New York session windows (applies 24h after Save)."),
+    TIME_CHANGE("Time-Change Lock Review", "Clears manual clock-tamper lock automatically 24h after Save.")
 }
+
+val GUARD_CONTROL_TYPES: List<BypassRequestType> = listOf(
+    BypassRequestType.UNINSTALL,
+    BypassRequestType.DISABLE_ACCESSIBILITY,
+    BypassRequestType.FORCE_STOP,
+    BypassRequestType.CLEAR_DATA,
+    BypassRequestType.TIME_CHANGE
+)
+
+enum class Tier2FieldKey(val label: String, val category: String) {
+    RATIO("Ratio (Split)", "FOMO"),
+    OPENING_PRICE("Opening Price", "FOMO"),
+    RISK_DISTANCE("Entry Zone Distance", "FOMO"),
+    SETUPS_PER_SESSION("Max Trades / Setups per Session", "FOMO"),
+    DEFAULT_LOT_SIZE("Lot Size Rule", "TIER 2"),
+    PROP_RISK_USD("Risk / SL Threshold", "TIER 2"),
+    COUNTDOWN_MINUTES("SL Countdown Timer", "TIER 2"),
+    LIVE_DEPOSITS_PER_SESSION("Live Deposits per Session", "TIER 2"),
+    PROP_FIRM_MODE("Prop Firm Mode", "TIER 2")
+}
+
+data class PendingTier2Item(
+    val key: Tier2FieldKey,
+    val encodedValue: String,
+    val displayValue: String,
+    val savedAtEpochMs: Long,
+    val savedAtSast: String,
+    val appliesAtEpochMs: Long,
+    val appliesDateSast: String,
+    val appliesLabelSast: String
+)
+
+data class PendingSessionTimesState(
+    val londonStart: String,
+    val londonEnd: String,
+    val newYorkStart: String,
+    val newYorkEnd: String,
+    val savedAtEpochMs: Long,
+    val savedAtSast: String,
+    val appliesAtEpochMs: Long,
+    val appliesElapsedMs: Long,
+    val bootCount: Int,
+    val appliesLabelSast: String,
+    val remainingSeconds: Long = 0L
+)
+
+data class GuardControlState(
+    val type: BypassRequestType,
+    val active: Boolean = true,
+    val pendingOff: Boolean = false,
+    val savedAtEpochMs: Long = 0L,
+    val savedAtSast: String = "",
+    val appliesAtEpochMs: Long = 0L,
+    val appliesElapsedMs: Long = 0L,
+    val bootCount: Int = -1,
+    val appliesLabelSast: String = "",
+    val remainingSeconds: Long = 0L
+)
 
 data class Mt5Position(
     val signature: String,
@@ -86,7 +144,14 @@ data class RulesConfig(
     val newYorkEnd: String = "16:30",
     val setupsPerSession: Int = 1,
     val liveDepositsPerSession: Int = 1,
-    val effectiveDateSast: String = ""
+    val ratioFirstPct: Int = 40,
+    val ratioSecondPct: Int = 60,
+    val riskDistance: Double? = null,
+    val openingPrice: Double? = null,
+    val defaultLotSize: Double? = null,
+    val propFirmModeEnabled: Boolean = true,
+    val effectiveDateSast: String = "",
+    val effectiveEpochMs: Long = 0L
 )
 
 data class PermissionStatus(
@@ -113,11 +178,7 @@ data class OverlayDecision(
 data class UninstallLockState(
     val requestActive: Boolean = false,
     val requestType: BypassRequestType = BypassRequestType.UNINSTALL,
-    val awaitSecondConfirmation: Boolean = false,
-    val unlockWindowActive: Boolean = false,
-    val unlockReady: Boolean = false,
-    val remainingSeconds: Long = 0L,
-    val windowRemainingSeconds: Long = 0L
+    val remainingSeconds: Long = 0L
 )
 
 data class TimeIntegrityState(
@@ -133,9 +194,22 @@ data class ProtectorUiState(
     val currentSastTime: String = "",
     val currentSession: SessionType = SessionType.CLOSED,
     val nextSessionLabel: String = "08:50 SAST",
+    val nextSessionCountdownSeconds: Long = 0L,
     val accountMode: AccountMode = AccountMode.NONE,
     val activeRules: RulesConfig = RulesConfig(),
-    val pendingRules: RulesConfig? = null,
+    val pendingTier2Items: Map<Tier2FieldKey, PendingTier2Item> = emptyMap(),
+    val pendingSessionTimes: PendingSessionTimesState? = null,
+    val guardControls: Map<BypassRequestType, GuardControlState> = GUARD_CONTROL_TYPES.associateWith {
+        GuardControlState(type = it, active = true)
+    },
+    val fomoProtectionEnabled: Boolean = false,
+    val fomoPendingOff: Boolean = false,
+    val fomoSavedAtEpochMs: Long = 0L,
+    val fomoSavedAtSast: String = "",
+    val fomoPendingOffDateSast: String = "",
+    val fomoPendingOffEpochMs: Long = 0L,
+    val fomoPendingOffLabelSast: String = "",
+    val fomoPendingRemainingSeconds: Long = 0L,
     val mt5Snapshot: Mt5Snapshot = Mt5Snapshot(),
     val permissions: PermissionStatus = PermissionStatus(),
     val overlayDecision: OverlayDecision = OverlayDecision(),
@@ -152,5 +226,6 @@ data class ProtectorUiState(
     val uninstallLock: UninstallLockState = UninstallLockState(),
     val timeIntegrity: TimeIntegrityState = TimeIntegrityState(),
     val protectionStarted: Boolean = false,
-    val lastReadError: String = UNKNOWN_MT5_TEXT
+    val lastReadError: String = UNKNOWN_MT5_TEXT,
+    val lastTrustedEpochMs: Long = 0L
 )

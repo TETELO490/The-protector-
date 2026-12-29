@@ -1,6 +1,6 @@
 workflows:
-  android-debug-apk:
-    name: Build The Protector Debug APK
+  android-user-debug-apk:
+    name: Build The Protector (USER) Debug APK
     max_build_duration: 45
     instance_type: mac_mini_m2
     environment:
@@ -14,21 +14,18 @@ workflows:
           if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             echo "Using repository gradlew"
           elif command -v gradle >/dev/null 2>&1; then
-            echo "Generating Gradle wrapper with system gradle"
-            gradle --version
             gradle wrapper --gradle-version 8.9
           else
-            echo "Downloading Gradle 8.9"
             curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle-8.9.zip
             unzip -q /tmp/gradle-8.9.zip -d /tmp
             /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9
           fi
           chmod +x gradlew
-      - name: Build Debug APK
+      - name: Build User Debug APK (NO private key / NO admin code)
         script: |
-          ./gradlew assembleDebug --stacktrace
+          ./gradlew assembleUserDebug --stacktrace
     artifacts:
-      - app/build/outputs/apk/debug/*.apk
+      - app/build/outputs/apk/user/debug/*.apk
     publishing:
       email:
         recipients:
@@ -37,14 +34,12 @@ workflows:
           success: true
           failure: true
 
-  android-release-apk:
-    name: Build The Protector Signed Release APK
+  android-admin-debug-apk:
+    name: Build Protector Admin (OWNER ONLY) Debug APK
     max_build_duration: 45
     instance_type: mac_mini_m2
     environment:
       java: 17
-      # Upload your keystore in Codemagic UI -> Code signing identities (or set env group)
-      # CM_KEYSTORE, CM_KEYSTORE_PASSWORD, CM_KEY_ALIAS, CM_KEY_PASSWORD
     scripts:
       - name: Set up local.properties
         script: |
@@ -53,14 +48,93 @@ workflows:
         script: |
           if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             echo "Using repository gradlew"
+          elif command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --gradle-version 8.9
           else
             curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle-8.9.zip
             unzip -q /tmp/gradle-8.9.zip -d /tmp
             /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9
           fi
           chmod +x gradlew
-      - name: Build Release APK
+      - name: Build Admin Debug APK (Owner phone only)
         script: |
-          ./gradlew assembleRelease --stacktrace
+          ./gradlew assembleAdminDebug --stacktrace
     artifacts:
-      - app/build/outputs/apk/release/*.apk
+      - app/build/outputs/apk/admin/debug/*.apk
+    publishing:
+      email:
+        recipients:
+          - tetelophokwane98@gmail.com
+        notify:
+          success: true
+          failure: true
+
+  android-user-release-apk:
+    name: Build The Protector (USER) Release APK
+    max_build_duration: 45
+    instance_type: mac_mini_m2
+    environment:
+      java: 17
+    scripts:
+      - name: Set up local.properties
+        script: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+      - name: Ensure Gradle 8.9 is available
+        script: |
+          if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Using repository gradlew"
+          elif command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --gradle-version 8.9
+          else
+            curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle-8.9.zip
+            unzip -q /tmp/gradle-8.9.zip -d /tmp
+            /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
+      - name: Build User Release APK (NO private key / NO admin code)
+        script: |
+          ./gradlew assembleUserRelease --stacktrace
+    artifacts:
+      - app/build/outputs/apk/user/release/*.apk
+    publishing:
+      email:
+        recipients:
+          - tetelophokwane98@gmail.com
+        notify:
+          success: true
+          failure: true
+
+  android-admin-release-apk:
+    name: Build Protector Admin (OWNER ONLY) Release APK
+    max_build_duration: 45
+    instance_type: mac_mini_m2
+    environment:
+      java: 17
+    scripts:
+      - name: Set up local.properties
+        script: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+      - name: Ensure Gradle 8.9 is available
+        script: |
+          if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Using repository gradlew"
+          elif command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --gradle-version 8.9
+          else
+            curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle-8.9.zip
+            unzip -q /tmp/gradle-8.9.zip -d /tmp
+            /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
+      - name: Build Admin Release APK (Owner phone only)
+        script: |
+          ./gradlew assembleAdminRelease --stacktrace
+    artifacts:
+      - app/build/outputs/apk/admin/release/*.apk
+    publishing:
+      email:
+        recipients:
+          - tetelophokwane98@gmail.com
+        notify:
+          success: true
+          failure: true

@@ -21,9 +21,38 @@ android {
         }
     }
 
+    flavorDimensions += "edition"
+    productFlavors {
+        create("user") {
+            dimension = "edition"
+            applicationId = "com.theprotector.mt5"
+            resValue("string", "app_name", "The Protector")
+            buildConfigField("boolean", "IS_ADMIN_BUILD", "false")
+        }
+        create("admin") {
+            dimension = "edition"
+            applicationId = "com.theprotector.mt5.admin"
+            resValue("string", "app_name", "Protector Admin")
+            buildConfigField("boolean", "IS_ADMIN_BUILD", "true")
+        }
+    }
+
+    signingConfigs {
+        val keystorePath = System.getenv("KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -12,9 +12,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,9 +44,17 @@ import com.theprotector.mt5.ui.theme.TextPrimary
 import com.theprotector.mt5.ui.theme.TextSecondary
 
 @Composable
-fun HomeScreen(state: ProtectorUiState) {
+fun HomeScreen(
+    state: ProtectorUiState,
+    onChooseAccountMode: (AccountMode) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenLive: () -> Unit,
+    onOpenSetup: () -> Unit
+) {
     val scroll = rememberScrollState()
     val snapshot = state.mt5Snapshot
+    val missingCorePerms = !state.permissions.accessibilityEnabled || !state.permissions.overlayGranted
+    val needsModeChoice = state.currentSession != SessionType.CLOSED && state.accountMode == AccountMode.NONE
 
     Column(
         modifier = Modifier
@@ -80,12 +91,14 @@ fun HomeScreen(state: ProtectorUiState) {
             )
         }
 
-        // Accessibility warning if turned off
-        if (!state.permissions.accessibilityEnabled) {
+        // Core permissions warning if Accessibility or Overlay is turned off
+        if (missingCorePerms) {
             AlertBannerCard(
-                title = "ACCESSIBILITY SERVICE IS OFF",
-                body = "MT5 reading is blind and protection is compromised. Re-enable it immediately in the Protection tab.",
-                color = DangerRed
+                title = "ACCESSIBILITY OR OVERLAY IS OFF",
+                body = "MT5/MT4 protection stays locked until both Accessibility Service and Display Over Other Apps are enabled.",
+                color = DangerRed,
+                actionLabel = "OPEN SETUP",
+                onAction = onOpenSetup
             )
         }
 
@@ -153,7 +166,10 @@ fun HomeScreen(state: ProtectorUiState) {
 
                 HorizontalDivider(color = BorderSubtle)
 
-                InfoRow("Next Session", state.nextSessionLabel)
+                InfoRow(
+                    "Next Session",
+                    "${SessionClock.formatCountdown(state.nextSessionCountdownSeconds)}  •  ${state.nextSessionLabel}"
+                )
                 InfoRow(
                     "Protection Status",
                     when {
@@ -167,6 +183,24 @@ fun HomeScreen(state: ProtectorUiState) {
                         state.sessionLocked || state.countdownActive -> DangerRed
                         state.monitorLockActive || state.currentSession == SessionType.CLOSED -> EmberAmber
                         else -> SafeGreen
+                    }
+                )
+                InfoRow(
+                    "Anti-Bypass Lock",
+                    if (state.uninstallLock.requestActive) "Tier 1 pending change active" else "Anti-bypass lock armed",
+                    valueColor = if (state.uninstallLock.requestActive) DangerRed else TextSecondary
+                )
+                InfoRow(
+                    "FOMO Protection",
+                    when {
+                        state.fomoPendingOff -> "ON (Pending OFF ${state.fomoPendingOffDateSast})"
+                        state.fomoProtectionEnabled -> "ON"
+                        else -> "OFF"
+                    },
+                    valueColor = when {
+                        state.fomoPendingOff -> EmberAmber
+                        state.fomoProtectionEnabled -> SafeGreen
+                        else -> TextSecondary
                     }
                 )
                 InfoRow("Prop Setups Used", "${state.setupsUsedThisSession} / ${state.activeRules.setupsPerSession} (Today: ${state.setupsUsedToday})")
@@ -210,10 +244,19 @@ fun HomeScreen(state: ProtectorUiState) {
                     )
                     InfoRow("Open Positions", snapshot.detectedPositionCount?.toString() ?: UNKNOWN_MT5_TEXT)
                 }
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = onOpenLive,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Text("INSPECT LIVE MT5 READER", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
             }
         }
 
-        // Active Today's Rules (read-only)
+        // Active Today's Rules (read-only) + in-app Mode Selector matching preview
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
@@ -226,14 +269,77 @@ fun HomeScreen(state: ProtectorUiState) {
                 InfoRow("New York Session", "${state.activeRules.newYorkStart} – ${state.activeRules.newYorkEnd} SAST")
                 InfoRow("Risk Limit Trigger", "-$${String.format("%.2f", state.activeRules.propRiskUsd)}")
                 InfoRow("Countdown Timer", "${state.activeRules.countdownMinutes}:00")
-                if (state.pendingRules != null) {
+                InfoRow("Prop Setups / Session", "${state.activeRules.setupsPerSession}")
+                InfoRow("Live Deposits / Session", "${state.activeRules.liveDepositsPerSession}")
+                InfoRow("Ratio (Split)", "${state.activeRules.ratioFirstPct}/${state.activeRules.ratioSecondPct}")
+                InfoRow("Entry Zone Distance", state.activeRules.riskDistance?.toString() ?: "Not set")
+                InfoRow("Opening Price", state.activeRules.openingPrice?.toString() ?: "Not set")
+                InfoRow("Lot Size Rule", state.activeRules.defaultLotSize?.toString() ?: "Not set")
+                InfoRow("Prop Firm Mode", if (state.activeRules.propFirmModeEnabled) "ON" else "OFF")
+
+                if (state.pendingTier2Items.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    state.pendingTier2Items.values.forEach { item ->
+                        Text(
+                            text = "Pending ${item.key.label}: ${item.displayValue} | Applies: ${item.appliesLabelSast}",
+                            color = EmberAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                state.pendingSessionTimes?.let { ps ->
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Pending - Applies Tomorrow (${state.pendingRules.effectiveDateSast} SAST)",
+                        text = "Pending Session Times: London ${ps.londonStart}-${ps.londonEnd}, NY ${ps.newYorkStart}-${ps.newYorkEnd} | Applies: ${ps.appliesLabelSast}",
                         color = EmberAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
                     )
+                }
+
+                if (needsModeChoice) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    HorizontalDivider(color = BorderSubtle)
+                    Text(
+                        text = "What are you trading this session? Choice locks until the next session.",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { onChooseAccountMode(AccountMode.PROP_FIRM) },
+                            modifier = Modifier.weight(1f).height(44.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
+                        ) {
+                            Text("PROP FIRM", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { onChooseAccountMode(AccountMode.LIVE_ACCOUNT) },
+                            modifier = Modifier.weight(1f).height(44.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = LiveBlue)
+                        ) {
+                            Text("LIVE ACCOUNT", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Button(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
+                ) {
+                    Text("Edit Rules for Tomorrow", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
         }
@@ -241,17 +347,32 @@ fun HomeScreen(state: ProtectorUiState) {
 }
 
 @Composable
-private fun AlertBannerCard(title: String, body: String, color: Color) {
+private fun AlertBannerCard(
+    title: String,
+    body: String,
+    color: Color,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.14f)),
         border = BorderStroke(1.dp, color.copy(alpha = 0.6f))
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(title, color = color, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            Spacer(modifier = Modifier.height(2.dp))
             Text(body, color = TextPrimary, fontSize = 12.sp)
+            if (actionLabel != null && onAction != null) {
+                Button(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameOrange),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Text(actionLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
         }
     }
 }

@@ -7,9 +7,16 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.theprotector.mt5.data.model.BypassRequestType
+import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
+import com.theprotector.mt5.data.model.GuardControlState
+import com.theprotector.mt5.data.model.PendingSessionTimesState
+import com.theprotector.mt5.data.model.PendingTier2Item
+import com.theprotector.mt5.data.model.Tier2FieldKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.protectorPrefs by preferencesDataStore(name = "the_protector_prefs")
 
@@ -21,18 +28,18 @@ data class AnchorData(
     val networkSource: String = "Not synced yet",
     val tamperDetected: Boolean = false,
     val tamperReason: String = "",
-    val uninstallRequestActive: Boolean = false,
-    val uninstallRequestType: String = "UNINSTALL",
-    val uninstallTargetEpochMs: Long = 0L,
-    val uninstallTargetElapsedMs: Long = 0L,
-    val uninstallBootCount: Int = -1,
-    val unlockWindowActive: Boolean = false,
-    val unlockWindowEndEpochMs: Long = 0L,
-    val unlockWindowEndElapsedMs: Long = 0L,
-    val unlockWindowBootCount: Int = -1,
     val protectionStarted: Boolean = false,
-    val lastPendingRulesEffectiveDate: String = "",
-    val accessibilityWasEnabled: Boolean = false
+    val accessibilityWasEnabled: Boolean = false,
+    val fomoProtectionEnabled: Boolean = false,
+    val fomoPendingOff: Boolean = false,
+    val fomoSavedAtEpochMs: Long = 0L,
+    val fomoSavedAtSast: String = "",
+    val fomoPendingOffDateSast: String = "",
+    val fomoPendingOffEpochMs: Long = 0L,
+    val fomoPendingOffLabelSast: String = "",
+    val pendingTier2Json: String = "",
+    val pendingSessionTimesJson: String = "",
+    val guardControlsJson: String = ""
 )
 
 class ProtectorDataStore(private val context: Context) {
@@ -46,20 +53,20 @@ class ProtectorDataStore(private val context: Context) {
         val TAMPER_DETECTED = booleanPreferencesKey("tamper_detected")
         val TAMPER_REASON = stringPreferencesKey("tamper_reason")
 
-        val UNINSTALL_ACTIVE = booleanPreferencesKey("uninstall_active")
-        val UNINSTALL_TYPE = stringPreferencesKey("uninstall_type")
-        val UNINSTALL_TARGET_EPOCH_MS = longPreferencesKey("uninstall_target_epoch_ms")
-        val UNINSTALL_TARGET_ELAPSED_MS = longPreferencesKey("uninstall_target_elapsed_ms")
-        val UNINSTALL_BOOT_COUNT = intPreferencesKey("uninstall_boot_count")
-
-        val WINDOW_ACTIVE = booleanPreferencesKey("unlock_window_active")
-        val WINDOW_END_EPOCH_MS = longPreferencesKey("unlock_window_end_epoch_ms")
-        val WINDOW_END_ELAPSED_MS = longPreferencesKey("unlock_window_end_elapsed_ms")
-        val WINDOW_BOOT_COUNT = intPreferencesKey("unlock_window_boot_count")
-
         val PROTECTION_STARTED = booleanPreferencesKey("protection_started")
-        val LAST_PENDING_DATE = stringPreferencesKey("last_pending_date")
         val ACCESSIBILITY_WAS_ENABLED = booleanPreferencesKey("accessibility_was_enabled")
+
+        val FOMO_ENABLED = booleanPreferencesKey("fomo_protection_enabled")
+        val FOMO_PENDING_OFF = booleanPreferencesKey("fomo_pending_off")
+        val FOMO_SAVED_AT_MS = longPreferencesKey("fomo_saved_at_ms")
+        val FOMO_SAVED_AT_SAST = stringPreferencesKey("fomo_saved_at_sast")
+        val FOMO_PENDING_OFF_DATE = stringPreferencesKey("fomo_pending_off_date_sast")
+        val FOMO_PENDING_OFF_EPOCH = longPreferencesKey("fomo_pending_off_epoch_ms")
+        val FOMO_PENDING_OFF_LABEL = stringPreferencesKey("fomo_pending_off_label_sast")
+
+        val PENDING_TIER2_JSON = stringPreferencesKey("tier2_pending_map_json")
+        val PENDING_SESSION_TIMES_JSON = stringPreferencesKey("tier1_session_times_json")
+        val GUARD_CONTROLS_JSON = stringPreferencesKey("tier1_guards_json")
     }
 
     val anchorFlow: Flow<AnchorData> = context.protectorPrefs.data.map { p ->
@@ -71,18 +78,18 @@ class ProtectorDataStore(private val context: Context) {
             networkSource = p[Keys.NETWORK_SOURCE] ?: "Not synced yet",
             tamperDetected = p[Keys.TAMPER_DETECTED] ?: false,
             tamperReason = p[Keys.TAMPER_REASON] ?: "",
-            uninstallRequestActive = p[Keys.UNINSTALL_ACTIVE] ?: false,
-            uninstallRequestType = p[Keys.UNINSTALL_TYPE] ?: "UNINSTALL",
-            uninstallTargetEpochMs = p[Keys.UNINSTALL_TARGET_EPOCH_MS] ?: 0L,
-            uninstallTargetElapsedMs = p[Keys.UNINSTALL_TARGET_ELAPSED_MS] ?: 0L,
-            uninstallBootCount = p[Keys.UNINSTALL_BOOT_COUNT] ?: -1,
-            unlockWindowActive = p[Keys.WINDOW_ACTIVE] ?: false,
-            unlockWindowEndEpochMs = p[Keys.WINDOW_END_EPOCH_MS] ?: 0L,
-            unlockWindowEndElapsedMs = p[Keys.WINDOW_END_ELAPSED_MS] ?: 0L,
-            unlockWindowBootCount = p[Keys.WINDOW_BOOT_COUNT] ?: -1,
             protectionStarted = p[Keys.PROTECTION_STARTED] ?: false,
-            lastPendingRulesEffectiveDate = p[Keys.LAST_PENDING_DATE] ?: "",
-            accessibilityWasEnabled = p[Keys.ACCESSIBILITY_WAS_ENABLED] ?: false
+            accessibilityWasEnabled = p[Keys.ACCESSIBILITY_WAS_ENABLED] ?: false,
+            fomoProtectionEnabled = p[Keys.FOMO_ENABLED] ?: false,
+            fomoPendingOff = p[Keys.FOMO_PENDING_OFF] ?: false,
+            fomoSavedAtEpochMs = p[Keys.FOMO_SAVED_AT_MS] ?: 0L,
+            fomoSavedAtSast = p[Keys.FOMO_SAVED_AT_SAST] ?: "",
+            fomoPendingOffDateSast = p[Keys.FOMO_PENDING_OFF_DATE] ?: "",
+            fomoPendingOffEpochMs = p[Keys.FOMO_PENDING_OFF_EPOCH] ?: 0L,
+            fomoPendingOffLabelSast = p[Keys.FOMO_PENDING_OFF_LABEL] ?: "",
+            pendingTier2Json = p[Keys.PENDING_TIER2_JSON] ?: "",
+            pendingSessionTimesJson = p[Keys.PENDING_SESSION_TIMES_JSON] ?: "",
+            guardControlsJson = p[Keys.GUARD_CONTROLS_JSON] ?: ""
         )
     }
 
@@ -108,62 +115,168 @@ class ProtectorDataStore(private val context: Context) {
         }
     }
 
-    suspend fun setUninstallRequest(
-        active: Boolean,
-        typeName: String,
-        targetEpochMs: Long,
-        targetElapsedMs: Long,
-        bootCount: Int
-    ) {
-        context.protectorPrefs.edit { p ->
-            p[Keys.UNINSTALL_ACTIVE] = active
-            p[Keys.UNINSTALL_TYPE] = typeName
-            p[Keys.UNINSTALL_TARGET_EPOCH_MS] = targetEpochMs
-            p[Keys.UNINSTALL_TARGET_ELAPSED_MS] = targetElapsedMs
-            p[Keys.UNINSTALL_BOOT_COUNT] = bootCount
-            if (!active) {
-                p[Keys.WINDOW_ACTIVE] = false
-                p[Keys.WINDOW_END_EPOCH_MS] = 0L
-                p[Keys.WINDOW_END_ELAPSED_MS] = 0L
-                p[Keys.WINDOW_BOOT_COUNT] = -1
-            }
-        }
-    }
-
-    suspend fun setUnlockWindow(
-        active: Boolean,
-        endEpochMs: Long,
-        endElapsedMs: Long,
-        bootCount: Int
-    ) {
-        context.protectorPrefs.edit { p ->
-            p[Keys.WINDOW_ACTIVE] = active
-            p[Keys.WINDOW_END_EPOCH_MS] = endEpochMs
-            p[Keys.WINDOW_END_ELAPSED_MS] = endElapsedMs
-            p[Keys.WINDOW_BOOT_COUNT] = bootCount
-            if (active) {
-                p[Keys.UNINSTALL_ACTIVE] = false
-                p[Keys.UNINSTALL_TARGET_EPOCH_MS] = 0L
-                p[Keys.UNINSTALL_TARGET_ELAPSED_MS] = 0L
-            }
-        }
-    }
-
     suspend fun setProtectionStarted(started: Boolean) {
         context.protectorPrefs.edit { p ->
             p[Keys.PROTECTION_STARTED] = started
         }
     }
 
-    suspend fun setLastPendingDate(dateSast: String) {
-        context.protectorPrefs.edit { p ->
-            p[Keys.LAST_PENDING_DATE] = dateSast
-        }
-    }
-
     suspend fun setAccessibilityWasEnabled(enabled: Boolean) {
         context.protectorPrefs.edit { p ->
             p[Keys.ACCESSIBILITY_WAS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setFomoState(
+        enabled: Boolean,
+        pendingOff: Boolean,
+        savedAtEpochMs: Long,
+        savedAtSast: String,
+        pendingOffDateSast: String,
+        pendingOffEpochMs: Long,
+        pendingOffLabelSast: String
+    ) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.FOMO_ENABLED] = enabled
+            p[Keys.FOMO_PENDING_OFF] = pendingOff
+            p[Keys.FOMO_SAVED_AT_MS] = savedAtEpochMs
+            p[Keys.FOMO_SAVED_AT_SAST] = savedAtSast
+            p[Keys.FOMO_PENDING_OFF_DATE] = pendingOffDateSast
+            p[Keys.FOMO_PENDING_OFF_EPOCH] = pendingOffEpochMs
+            p[Keys.FOMO_PENDING_OFF_LABEL] = pendingOffLabelSast
+        }
+    }
+
+    suspend fun savePendingTier2Map(map: Map<Tier2FieldKey, PendingTier2Item>) {
+        val root = JSONObject()
+        for ((k, item) in map) {
+            val obj = JSONObject()
+            obj.put("encodedValue", item.encodedValue)
+            obj.put("displayValue", item.displayValue)
+            obj.put("savedAtEpochMs", item.savedAtEpochMs)
+            obj.put("savedAtSast", item.savedAtSast)
+            obj.put("appliesAtEpochMs", item.appliesAtEpochMs)
+            obj.put("appliesDateSast", item.appliesDateSast)
+            obj.put("appliesLabelSast", item.appliesLabelSast)
+            root.put(k.name, obj)
+        }
+        context.protectorPrefs.edit { p ->
+            p[Keys.PENDING_TIER2_JSON] = root.toString()
+        }
+    }
+
+    suspend fun savePendingSessionTimes(pending: PendingSessionTimesState?) {
+        val serialized = if (pending == null) {
+            ""
+        } else {
+            JSONObject().apply {
+                put("londonStart", pending.londonStart)
+                put("londonEnd", pending.londonEnd)
+                put("newYorkStart", pending.newYorkStart)
+                put("newYorkEnd", pending.newYorkEnd)
+                put("savedAtEpochMs", pending.savedAtEpochMs)
+                put("savedAtSast", pending.savedAtSast)
+                put("appliesAtEpochMs", pending.appliesAtEpochMs)
+                put("appliesElapsedMs", pending.appliesElapsedMs)
+                put("bootCount", pending.bootCount)
+                put("appliesLabelSast", pending.appliesLabelSast)
+            }.toString()
+        }
+        context.protectorPrefs.edit { p ->
+            p[Keys.PENDING_SESSION_TIMES_JSON] = serialized
+        }
+    }
+
+    suspend fun saveGuardControls(map: Map<BypassRequestType, GuardControlState>) {
+        val root = JSONObject()
+        for ((type, state) in map) {
+            val obj = JSONObject()
+            obj.put("active", state.active)
+            obj.put("pendingOff", state.pendingOff)
+            obj.put("savedAtEpochMs", state.savedAtEpochMs)
+            obj.put("savedAtSast", state.savedAtSast)
+            obj.put("appliesAtEpochMs", state.appliesAtEpochMs)
+            obj.put("appliesElapsedMs", state.appliesElapsedMs)
+            obj.put("bootCount", state.bootCount)
+            obj.put("appliesLabelSast", state.appliesLabelSast)
+            root.put(type.name, obj)
+        }
+        context.protectorPrefs.edit { p ->
+            p[Keys.GUARD_CONTROLS_JSON] = root.toString()
+        }
+    }
+
+    companion object {
+        fun parsePendingTier2Map(json: String): Map<Tier2FieldKey, PendingTier2Item> {
+            if (json.isBlank()) return emptyMap()
+            return try {
+                val root = JSONObject(json)
+                val out = LinkedHashMap<Tier2FieldKey, PendingTier2Item>()
+                for (key in Tier2FieldKey.entries) {
+                    if (!root.has(key.name)) continue
+                    val obj = root.optJSONObject(key.name) ?: continue
+                    out[key] = PendingTier2Item(
+                        key = key,
+                        encodedValue = obj.optString("encodedValue", ""),
+                        displayValue = obj.optString("displayValue", ""),
+                        savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
+                        savedAtSast = obj.optString("savedAtSast", ""),
+                        appliesAtEpochMs = obj.optLong("appliesAtEpochMs", 0L),
+                        appliesDateSast = obj.optString("appliesDateSast", ""),
+                        appliesLabelSast = obj.optString("appliesLabelSast", "")
+                    )
+                }
+                out
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+
+        fun parsePendingSessionTimes(json: String): PendingSessionTimesState? {
+            if (json.isBlank()) return null
+            return try {
+                val obj = JSONObject(json)
+                PendingSessionTimesState(
+                    londonStart = obj.optString("londonStart", "08:50"),
+                    londonEnd = obj.optString("londonEnd", "11:00"),
+                    newYorkStart = obj.optString("newYorkStart", "14:50"),
+                    newYorkEnd = obj.optString("newYorkEnd", "16:30"),
+                    savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
+                    savedAtSast = obj.optString("savedAtSast", ""),
+                    appliesAtEpochMs = obj.optLong("appliesAtEpochMs", 0L),
+                    appliesElapsedMs = obj.optLong("appliesElapsedMs", 0L),
+                    bootCount = obj.optInt("bootCount", -1),
+                    appliesLabelSast = obj.optString("appliesLabelSast", "")
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun parseGuardControls(json: String): Map<BypassRequestType, GuardControlState> {
+            val defaults = GUARD_CONTROL_TYPES.associateWith { GuardControlState(type = it, active = true) }.toMutableMap()
+            if (json.isBlank()) return defaults
+            return try {
+                val root = JSONObject(json)
+                for (type in GUARD_CONTROL_TYPES) {
+                    if (!root.has(type.name)) continue
+                    val obj = root.optJSONObject(type.name) ?: continue
+                    defaults[type] = GuardControlState(
+                        type = type,
+                        active = obj.optBoolean("active", true),
+                        pendingOff = obj.optBoolean("pendingOff", false),
+                        savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
+                        savedAtSast = obj.optString("savedAtSast", ""),
+                        appliesAtEpochMs = obj.optLong("appliesAtEpochMs", 0L),
+                        appliesElapsedMs = obj.optLong("appliesElapsedMs", 0L),
+                        bootCount = obj.optInt("bootCount", -1),
+                        appliesLabelSast = obj.optString("appliesLabelSast", "")
+                    )
+                }
+                defaults
+            } catch (_: Exception) {
+                defaults
+            }
         }
     }
 }

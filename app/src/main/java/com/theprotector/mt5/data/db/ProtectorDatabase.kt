@@ -11,7 +11,7 @@ import androidx.room.RoomDatabase
         SessionStateEntity::class,
         EventLogEntity::class
     ],
-    version = 1,
+    version = 3,
     exportSchema = false
 )
 abstract class ProtectorDatabase : RoomDatabase() {

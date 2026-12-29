@@ -21,6 +21,9 @@ interface ProtectorDao {
     @Query("DELETE FROM rules WHERE ruleType = 'PENDING'")
     suspend fun deletePendingRules()
 
+    @Query("DELETE FROM rules WHERE ruleType = :type")
+    suspend fun deleteRules(type: String)
+
     @Query("SELECT * FROM session_state WHERE id = 1 LIMIT 1")
     suspend fun getSessionState(): SessionStateEntity?
 

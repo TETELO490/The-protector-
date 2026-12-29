@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import com.theprotector.mt5.BuildConfig
 import com.theprotector.mt5.ProtectorApp
 import com.theprotector.mt5.data.model.MONITORED_TRADING_PACKAGES
 import com.theprotector.mt5.util.AlertNotifier
@@ -38,6 +39,16 @@ class ProtectorForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as ProtectorApp
+        if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+            scope.launch {
+                app.repository.forceClearAllOverlaysForExpiredLicense()
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val notification = AlertNotifier.buildServiceNotification(
             context = this,
             title = "The Protector 🔥 Active",
@@ -57,6 +68,13 @@ class ProtectorForegroundService : Service() {
             app.repository.initialize()
             while (isActive) {
                 try {
+                    if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+                        app.repository.forceClearAllOverlaysForExpiredLicense()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        break
+                    }
+
                     val fgPkg = queryForegroundPackageViaUsageStats()
                     val tradingInForeground: Boolean? = if (fgPkg != null) {
                         fgPkg in MONITORED_TRADING_PACKAGES
@@ -128,9 +146,17 @@ class ProtectorForegroundService : Service() {
 
     companion object {
         fun start(context: Context) {
+            if (BuildConfig.IS_ADMIN_BUILD) return
             val intent = Intent(context, ProtectorForegroundService::class.java)
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, ProtectorForegroundService::class.java)
+            runCatching {
+                context.stopService(intent)
             }
         }
     }

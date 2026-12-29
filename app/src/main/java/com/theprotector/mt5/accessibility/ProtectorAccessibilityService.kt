@@ -3,9 +3,11 @@ package com.theprotector.mt5.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.theprotector.mt5.BuildConfig
 import com.theprotector.mt5.ProtectorApp
 import com.theprotector.mt5.data.model.MONITORED_TRADING_PACKAGES
 import com.theprotector.mt5.data.model.Mt5Snapshot
+import com.theprotector.mt5.service.ProtectorForegroundService
 import com.theprotector.mt5.util.AlertNotifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +38,13 @@ class ProtectorAccessibilityService : AccessibilityService() {
         instance = this
         AlertNotifier.clearAccessibilityOffNotification(this)
         val app = application as ProtectorApp
+        if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+            ProtectorForegroundService.stop(this)
+            scope.launch {
+                app.repository.forceClearAllOverlaysForExpiredLicense()
+            }
+            return
+        }
         scope.launch {
             app.repository.onAccessibilityStateChanged(enabled = true)
         }
@@ -45,6 +54,16 @@ class ProtectorAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
         val app = application as ProtectorApp
+
+        // Expired / never approved / Admin build: ALL protection OFF, MT5/MT4 & Settings fully unlocked
+        if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+            ProtectorForegroundService.stop(this)
+            scope.launch {
+                app.repository.forceClearAllOverlaysForExpiredLicense()
+            }
+            return
+        }
+
         val now = System.currentTimeMillis()
 
         // 1. Guard Android Settings / Package Installer against bypassing The Protector

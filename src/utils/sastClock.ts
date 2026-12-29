@@ -65,6 +65,32 @@ export function getTomorrowDateSast(epochMs: number): string {
   return getSastParts(epochMs + 24 * 60 * 60 * 1000).dateStr;
 }
 
+/**
+ * Tier 2 timing (strictly next London 08:50 SAST, never NY, never mid-session):
+ * - Before London start today -> applies TODAY at London start (stays for NY same day)
+ * - During London, during NY, or after London -> applies TOMORROW at London start
+ */
+export function getNextLondonEffective(
+  epochMs: number,
+  londonStartHhMm = '08:50'
+): { effectiveDateSast: string; effectiveEpochMs: number; londonLabel: string } {
+  const p = getSastParts(epochMs);
+  const nowMinutes = p.hour * 60 + p.minute;
+  const nowSecondsOfDay = nowMinutes * 60 + p.second;
+  const londonStartMin = toMinutes(londonStartHhMm, 8 * 60 + 50);
+  const beforeLondon = nowMinutes < londonStartMin;
+  const targetDate = beforeLondon ? p.dateStr : getTomorrowDateSast(epochMs);
+  const deltaSeconds = beforeLondon
+    ? londonStartMin * 60 - nowSecondsOfDay
+    : 24 * 3600 - nowSecondsOfDay + londonStartMin * 60;
+  const label = isValidTimeFormat(londonStartHhMm) ? londonStartHhMm.trim() : '08:50';
+  return {
+    effectiveDateSast: targetDate,
+    effectiveEpochMs: Math.floor(epochMs / 1000) * 1000 + Math.max(0, deltaSeconds) * 1000,
+    londonLabel: label,
+  };
+}
+
 export function formatDateTimeSast(epochMs: number): string {
   const p = getSastParts(epochMs);
   return `${p.dateStr} ${p.timeStr} SAST`;
