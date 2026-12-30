@@ -9,6 +9,7 @@ import com.theprotector.mt5.data.model.MONITORED_TRADING_PACKAGES
 import com.theprotector.mt5.data.model.Mt5Snapshot
 import com.theprotector.mt5.service.ProtectorForegroundService
 import com.theprotector.mt5.util.AlertNotifier
+import com.theprotector.mt5.util.PermissionChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -207,13 +208,25 @@ class ProtectorAccessibilityService : AccessibilityService() {
             if (!mentionsProtector) {
                 null
             } else {
+                val deviceAdminActive = PermissionChecker.isDeviceAdminEnabled(this)
+                val isDeviceAdminActivateScreen = !deviceAdminActive &&
+                    !pkg.contains("packageinstaller") &&
+                    (joined.contains("device admin") || joined.contains("activate this device admin")) &&
+                    !joined.contains("force stop") &&
+                    !joined.contains("clear storage") &&
+                    !joined.contains("clear data")
+                val isDeviceAdminDeactivateScreen = joined.contains("deactivate") ||
+                    joined.contains("remove active admin") ||
+                    (deviceAdminActive && joined.contains("device admin") && !joined.contains("activate this device admin"))
+
                 when {
+                    isDeviceAdminActivateScreen -> null
                     pkg.contains("packageinstaller") && joined.contains("uninstall") -> "Uninstall The Protector"
                     joined.contains("force stop") || joined.contains("clear storage") || joined.contains("clear data") ->
                         "App Info (Force Stop / Clear Data / Uninstall)"
                     joined.contains("protector mt5 watcher") || joined.contains("accessibility") ->
                         "Accessibility Service Settings"
-                    joined.contains("deactivate") || joined.contains("device admin") || joined.contains("remove active admin") ->
+                    isDeviceAdminDeactivateScreen ->
                         "Device Admin Settings"
                     joined.contains("uninstall") -> "Uninstall Confirmation"
                     else -> null

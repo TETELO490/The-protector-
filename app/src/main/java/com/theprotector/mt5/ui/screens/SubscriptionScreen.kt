@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -103,6 +104,7 @@ fun SubscriptionScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .systemBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -254,7 +256,7 @@ fun SubscriptionScreen(
                         value = approvalInput,
                         onValueChange = { approvalInput = it },
                         label = { Text("Approval Code", fontSize = 12.sp) },
-                        placeholder = { Text("Paste Approval Code here", fontSize = 12.sp) },
+                        placeholder = { Text("Paste long Approval Code from Admin app", fontSize = 12.sp) },
                         minLines = 3,
                         maxLines = 5,
                         colors = OutlinedTextFieldDefaults.colors(

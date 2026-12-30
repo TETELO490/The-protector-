@@ -2,6 +2,7 @@ package com.theprotector.mt5.util
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
 import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
@@ -151,8 +152,15 @@ object PermissionChecker {
             putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, component)
             putExtra(
                 DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Protects The Protector from accidental uninstall while discipline rules are active."
+                "Keeps The Protector active while your trading discipline rules are running."
             )
+        }
+        if (context is Activity) {
+            try {
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+            }
         }
         launchSafe(context, intent, Intent(Settings.ACTION_SECURITY_SETTINGS))
     }

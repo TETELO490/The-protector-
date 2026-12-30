@@ -123,7 +123,11 @@ class LicenseManager(
         }
 
         val decoded = LicenseCodec.decodeApprovalCode(rawInput)
-            ?: return fail("Invalid Approval Code format. Check for typos and try again.")
+            ?: return if (LicenseCodec.normalizeDeviceCode(rawInput) != null) {
+                fail("That is your Device Code, not an Approval Code. Open the Admin app, enter ${LicenseCodec.normalizeDeviceCode(rawInput)} to generate a signed Approval Code, then paste that long code here.")
+            } else {
+                fail("Invalid Approval Code format. Check for typos and try again.")
+            }
 
         if (!LicenseVerifier.verify(deviceCode, decoded)) {
             onGuardLog("TAMPER", "Rejected invalid or wrong-device Approval Code (serial ${decoded.serial})")
