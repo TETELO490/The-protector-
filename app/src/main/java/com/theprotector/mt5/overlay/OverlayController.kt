@@ -221,10 +221,11 @@ class OverlayController(
             }
         }
 
+        frame.setBackgroundColor(Color.BLACK)
         // Exact user-provided lion shield emblem background (not regenerated)
         val bgImage = ImageView(context).apply {
             setImageResource(R.drawable.protector_logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         frame.addView(
             bgImage,
@@ -368,9 +369,10 @@ class OverlayController(
         val root = LockOverlayFrameLayout(context) {
             exitToHomeWithoutRevealingTradingApp()
         }
+        root.setBackgroundColor(Color.BLACK)
         val bgImage = ImageView(context).apply {
             setImageResource(R.drawable.protector_logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         root.addView(bgImage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val scrim = View(context).apply {
@@ -532,9 +534,10 @@ class OverlayController(
             removeOverlay()
             ProtectorAccessibilityService.instance?.navigateBackInsideMt5()
         }
+        root.setBackgroundColor(Color.BLACK)
         val bgImage = ImageView(context).apply {
             setImageResource(R.drawable.protector_logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         root.addView(bgImage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val scrim = View(context).apply {

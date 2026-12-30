@@ -85,6 +85,7 @@ class ProtectorForegroundService : Service() {
 
                     val state = app.repository.uiState.value
                     val statusLine = when {
+                        state.testingBypassEnabled -> "Testing Bypass ON — logs & locks paused"
                         !state.permissions.accessibilityEnabled -> "Accessibility OFF — MT5 locked"
                         state.countdownActive -> "⚠️ Countdown active — place hard SL"
                         state.monitorLockActive -> "🔒 Monitor Lock — no new trades"

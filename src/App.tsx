@@ -102,6 +102,23 @@ export default function App() {
         </div>
       </header>
 
+      {store.state.testingBypassEnabled && (
+        <div className="bg-[#211A0E]/95 border-b border-[#FFAB40]/70 px-5 py-2">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[#FFAB40]">
+              Temporary Testing Bypass is ON — Guard logs are paused and locks are bypassed.
+            </span>
+            <button
+              type="button"
+              onClick={() => store.setTestingBypass(false)}
+              className="px-3 py-1 rounded bg-[#2ECC71] text-black font-bold hover:bg-[#27AE60] transition-colors cursor-pointer"
+            >
+              Clear Bypass
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-5 py-8 pb-24 md:pb-12">
         {view === 'home' && (
@@ -148,6 +165,8 @@ export default function App() {
             onSyncNetworkUtc={store.syncNetworkUtc}
             onSaveGuardProtection={store.saveGuardProtection}
             onCancelPendingGuardProtection={store.cancelPendingGuardProtection}
+            onSetTestingBypass={store.setTestingBypass}
+            onApplyAllPendingNow={store.applyAllPendingNowForTesting}
             onOpenSetup={() => navigate('setup')}
           />
         )}

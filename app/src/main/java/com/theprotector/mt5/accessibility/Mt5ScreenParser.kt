@@ -3,6 +3,7 @@ package com.theprotector.mt5.accessibility
 import android.view.accessibility.AccessibilityNodeInfo
 import com.theprotector.mt5.data.model.Mt5Position
 import com.theprotector.mt5.data.model.Mt5Snapshot
+import java.util.Locale
 
 /**
  * Extracts ONLY real, visible text from MetaTrader 5 (net.metaquotes.metatrader5) AccessibilityNodeInfo trees.
@@ -62,7 +63,7 @@ object Mt5ScreenParser {
             if (posProfits.isNotEmpty()) posProfits.sum() else null
         }
         val floatingPnlText = headerFloatingPnl?.second ?: computedFloatingPnl?.let {
-            String.format("%.2f", it)
+            String.format(Locale.US, "%.2f", it)
         }
 
         // If Equity and Balance are both visible and no explicit PnL node matched, equity - balance is exact MT5 floating PnL.
@@ -72,7 +73,7 @@ object Mt5ScreenParser {
             null
         }
 
-        val finalFloatingPnlText = floatingPnlText ?: finalFloatingPnl?.let { String.format("%.2f", it) }
+        val finalFloatingPnlText = floatingPnlText ?: finalFloatingPnl?.let { String.format(Locale.US, "%.2f", it) }
 
         val explicitEmptyPositions = detectNoPositionsText(allLower)
         val detectedCount = when {

@@ -262,7 +262,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             instance = null
         }
         val app = application as ProtectorApp
-        scope.launch {
+        CoroutineScope(Dispatchers.Default).launch {
             app.repository.onAccessibilityStateChanged(enabled = false)
         }
         scope.cancel()

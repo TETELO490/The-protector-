@@ -170,5 +170,7 @@ export interface PersistedProtectorState {
   fomoPendingOffLabelSast: string;
   timeTamperDetected: boolean;
   timeTamperReason: string;
+  /** Temporary testing bypass: suppresses all Guard logs and lifts all locks/gates while ON. Defaults to false. */
+  testingBypassEnabled: boolean;
   events: EventLogEntry[];
 }

@@ -125,7 +125,7 @@ fun SubscriptionScreen(
 
             if (!subscription.isActive) {
                 Text(
-                    text = "All protection services are OFF and MT5/MT4 is fully unlocked until a valid Approval Code is activated.",
+                    text = "An Approval Code from the Admin app is required before this app can function, even with bypasses. All protection services stay OFF and MT5/MT4 stays unlocked until activated.",
                     color = TextSecondary,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center

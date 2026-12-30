@@ -92,7 +92,7 @@ fun HomeScreen(
         }
 
         // Core permissions warning if Accessibility or Overlay is turned off
-        if (missingCorePerms) {
+        if (missingCorePerms && !state.testingBypassEnabled) {
             AlertBannerCard(
                 title = "ACCESSIBILITY OR OVERLAY IS OFF",
                 body = "MT5/MT4 protection stays locked until both Accessibility Service and Display Over Other Apps are enabled.",
@@ -173,6 +173,7 @@ fun HomeScreen(
                 InfoRow(
                     "Protection Status",
                     when {
+                        state.testingBypassEnabled -> "TESTING BYPASS ON (Logs & Locks Paused)"
                         state.sessionLocked -> "LOCKED (${state.sessionLockReason.ifBlank { "Until next session" }})"
                         state.monitorLockActive -> "🔒 MONITOR LOCK (No New Trades)"
                         state.countdownActive -> "⚠️ SL COUNTDOWN (${SessionClock.formatCountdown(state.countdownRemainingSeconds)})"
@@ -180,6 +181,7 @@ fun HomeScreen(
                         else -> "ACTIVE WATCHING"
                     },
                     valueColor = when {
+                        state.testingBypassEnabled -> EmberAmber
                         state.sessionLocked || state.countdownActive -> DangerRed
                         state.monitorLockActive || state.currentSession == SessionType.CLOSED -> EmberAmber
                         else -> SafeGreen
@@ -187,8 +189,16 @@ fun HomeScreen(
                 )
                 InfoRow(
                     "Anti-Bypass Lock",
-                    if (state.uninstallLock.requestActive) "Tier 1 pending change active" else "Anti-bypass lock armed",
-                    valueColor = if (state.uninstallLock.requestActive) DangerRed else TextSecondary
+                    when {
+                        state.testingBypassEnabled -> "Bypassed for testing"
+                        state.uninstallLock.requestActive -> "Tier 1 pending change active"
+                        else -> "Anti-bypass lock armed"
+                    },
+                    valueColor = when {
+                        state.testingBypassEnabled -> EmberAmber
+                        state.uninstallLock.requestActive -> DangerRed
+                        else -> TextSecondary
+                    }
                 )
                 InfoRow(
                     "FOMO Protection",
@@ -339,7 +349,7 @@ fun HomeScreen(
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
                 ) {
-                    Text("Edit Rules for Tomorrow", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("Edit Rules", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
         }

@@ -42,6 +42,8 @@ import com.theprotector.mt5.util.PermissionChecker
 fun SetupPermissionsScreen(
     permissions: PermissionStatus,
     protectionStarted: Boolean = false,
+    allowBackWithoutPermissions: Boolean = false,
+    onBackToApp: (() -> Unit)? = null,
     onRequestNotificationRuntime: () -> Unit,
     onStartProtection: () -> Unit
 ) {
@@ -217,6 +219,24 @@ fun SetupPermissionsScreen(
                 fontSize = 15.sp,
                 color = if (permissions.requiredReady) Color.White else TextSecondary
             )
+        }
+
+        if (allowBackWithoutPermissions && onBackToApp != null && !permissions.requiredReady) {
+            OutlinedButton(
+                onClick = onBackToApp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, EmberAmber)
+            ) {
+                Text(
+                    text = "BACK TO APP (TESTING BYPASS ON)",
+                    color = EmberAmber,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

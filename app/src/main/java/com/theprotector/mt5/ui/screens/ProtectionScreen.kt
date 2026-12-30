@@ -56,11 +56,14 @@ fun ProtectionScreen(
     onOpenPermissions: () -> Unit,
     onSyncNetworkTime: ((Boolean) -> Unit) -> Unit,
     onSaveGuardProtection: (BypassRequestType, Boolean, (Boolean, String) -> Unit) -> Unit,
-    onCancelPendingGuardProtection: (BypassRequestType) -> Unit
+    onCancelPendingGuardProtection: (BypassRequestType) -> Unit,
+    onSetTestingBypass: (Boolean) -> Unit,
+    onApplyAllPendingNow: ((String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
     var syncFeedback by remember { mutableStateOf("") }
+    var bypassFeedback by remember { mutableStateOf("") }
     var lastGuardFeedback by remember { mutableStateOf<Map<BypassRequestType, String>>(emptyMap()) }
 
     Column(
@@ -81,6 +84,81 @@ fun ProtectionScreen(
             color = TextSecondary,
             fontSize = 12.sp
         )
+
+        // Temporary Testing Bypass (Default OFF — easy to clear or remove later)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (state.testingBypassEnabled) Color(0xFF211A0E) else SurfaceCard
+            ),
+            border = BorderStroke(
+                1.dp,
+                if (state.testingBypassEnabled) EmberAmber else EmberAmber.copy(alpha = 0.45f)
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("TEMPORARY TESTING BYPASS", color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (state.testingBypassEnabled) "ACTIVE (LOGS PAUSED)" else "OFF (PROTECTED)",
+                        color = if (state.testingBypassEnabled) EmberAmber else SafeGreen,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Text(
+                    text = if (state.testingBypassEnabled) {
+                        "ACTIVE — All Guard event logs are paused, MT5/MT4 overlays, locks, and setup gates are bypassed, and pending changes can be applied immediately. Admin app approval is still required. Clear this bypass when done testing."
+                    } else {
+                        "OFF — Real protection and Guard logging are active. Turn this ON only while testing to pause all logging and bypass locks, overlays, and setup gates. Admin app approval is always required."
+                    },
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+                if (state.testingBypassEnabled) {
+                    Button(
+                        onClick = {
+                            onSetTestingBypass(false)
+                            bypassFeedback = "Testing bypass cleared — full protection and logging restored."
+                        },
+                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SafeGreen)
+                    ) {
+                        Text("CLEAR BYPASS & RESTORE PROTECTION", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = {
+                            onApplyAllPendingNow { msg ->
+                                bypassFeedback = msg
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = EmberAmber)
+                    ) {
+                        Text("APPLY ALL PENDING CHANGES NOW", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            onSetTestingBypass(true)
+                            bypassFeedback = "Testing bypass enabled — no new events will be logged until cleared."
+                        },
+                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, EmberAmber)
+                    ) {
+                        Text("ENABLE TESTING BYPASS", color = EmberAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (bypassFeedback.isNotBlank()) {
+                    Text(text = bypassFeedback, color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
 
         // Subscription Status card
         Card(

@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -63,7 +64,9 @@ import com.theprotector.mt5.ui.screens.LiveMonitorScreen
 import com.theprotector.mt5.ui.screens.ProtectionScreen
 import com.theprotector.mt5.ui.screens.SettingsScreen
 import com.theprotector.mt5.ui.screens.SetupPermissionsScreen
+import com.theprotector.mt5.ui.theme.EmberAmber
 import com.theprotector.mt5.ui.theme.FlameOrange
+import com.theprotector.mt5.ui.theme.SafeGreen
 import com.theprotector.mt5.ui.theme.SurfaceDark
 import com.theprotector.mt5.ui.theme.TextSecondary
 import com.theprotector.mt5.ui.theme.TheProtectorTheme
@@ -137,7 +140,7 @@ fun ProtectorRootUi(
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var showChecklistOverlay by remember { mutableStateOf(false) }
 
-    val mustShowSetup = !state.protectionStarted || !state.permissions.requiredReady || showChecklistOverlay
+    val mustShowSetup = showChecklistOverlay || (!state.testingBypassEnabled && (!state.protectionStarted || !state.permissions.requiredReady))
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // Exact user-provided lion shield image framed completely (not cropped) like preview
@@ -172,12 +175,16 @@ fun ProtectorRootUi(
                     SetupPermissionsScreen(
                         permissions = state.permissions,
                         protectionStarted = state.protectionStarted,
+                        allowBackWithoutPermissions = state.testingBypassEnabled,
+                        onBackToApp = { showChecklistOverlay = false },
                         onRequestNotificationRuntime = onRequestNotificationPermission,
                         onStartProtection = {
                             scope.launch {
                                 val ok = app.repository.markProtectionStarted()
-                                if (ok && app.licenseManager.isActive()) {
-                                    ProtectorForegroundService.start(app)
+                                if (ok) {
+                                    if (app.licenseManager.isActive() && !state.testingBypassEnabled) {
+                                        ProtectorForegroundService.start(app)
+                                    }
                                     showChecklistOverlay = false
                                 }
                             }
@@ -263,12 +270,43 @@ fun ProtectorRootUi(
                     }
                 }
             ) { padding ->
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding)
                 ) {
-                    when (currentTab) {
+                    if (state.testingBypassEnabled) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xF2211A0E))
+                                .border(BorderStroke(1.dp, EmberAmber.copy(alpha = 0.6f)))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "TEST BYPASS ON — Logs & locks paused",
+                                color = EmberAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        app.repository.setTestingBypass(false)
+                                    }
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SafeGreen),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("Clear", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (currentTab) {
                         AppTab.HOME -> HomeScreen(
                             state = state,
                             onChooseAccountMode = { mode ->
@@ -353,8 +391,20 @@ fun ProtectorRootUi(
                                 scope.launch {
                                     app.repository.cancelPendingGuardProtection(type)
                                 }
+                            },
+                            onSetTestingBypass = { enabled ->
+                                scope.launch {
+                                    app.repository.setTestingBypass(enabled)
+                                }
+                            },
+                            onApplyAllPendingNow = { cb ->
+                                scope.launch {
+                                    val msg = app.repository.applyAllPendingNowForTesting()
+                                    cb(msg)
+                                }
                             }
                         )
+                    }
                     }
                 }
             }

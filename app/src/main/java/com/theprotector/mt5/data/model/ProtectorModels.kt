@@ -226,6 +226,7 @@ data class ProtectorUiState(
     val uninstallLock: UninstallLockState = UninstallLockState(),
     val timeIntegrity: TimeIntegrityState = TimeIntegrityState(),
     val protectionStarted: Boolean = false,
+    val testingBypassEnabled: Boolean = false,
     val lastReadError: String = UNKNOWN_MT5_TEXT,
     val lastTrustedEpochMs: Long = 0L
 )

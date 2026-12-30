@@ -79,6 +79,7 @@ function createInitialState(nowMs: number): PersistedProtectorState {
     fomoPendingOffLabelSast: '',
     timeTamperDetected: false,
     timeTamperReason: '',
+    testingBypassEnabled: false,
     events: [],
   };
 }
@@ -116,6 +117,7 @@ function loadState(): PersistedProtectorState {
       fomoPendingOffDateSast: parsed.fomoPendingOffDateSast ?? '',
       fomoPendingOffEpochMs: parsed.fomoPendingOffEpochMs ?? 0,
       fomoPendingOffLabelSast: parsed.fomoPendingOffLabelSast ?? '',
+      testingBypassEnabled: parsed.testingBypassEnabled ?? false,
       events: Array.isArray(parsed.events) ? parsed.events : [],
     };
   } catch {
@@ -127,8 +129,10 @@ function appendLog(
   events: EventLogEntry[],
   category: EventLogEntry['category'],
   message: string,
-  nowMs: number
+  nowMs: number,
+  bypassEnabled = false
 ): EventLogEntry[] {
+  if (bypassEnabled) return events;
   const entry: EventLogEntry = {
     id: `${nowMs}-${Math.random().toString(36).slice(2, 8)}`,
     timestampEpochMs: nowMs,
@@ -266,17 +270,22 @@ export function useProtectorStore() {
           setNetworkSource('Server UTC Date header');
           const skew = Math.abs(wallMs - netMs);
           if (skew > CLOCK_DRIFT_THRESHOLD_MS) {
-            setState((prev) => ({
-              ...prev,
-              timeTamperDetected: true,
-              timeTamperReason: `Local clock differs from network UTC by ${Math.round(skew / 1000)}s`,
-              events: appendLog(
-                prev.events,
-                'TAMPER',
-                `Manual clock skew detected (${Math.round(skew / 1000)}s vs network UTC) — staying locked`,
-                netMs
-              ),
-            }));
+            setState((prev) =>
+              prev.testingBypassEnabled
+                ? prev
+                : {
+                    ...prev,
+                    timeTamperDetected: true,
+                    timeTamperReason: `Local clock differs from network UTC by ${Math.round(skew / 1000)}s`,
+                    events: appendLog(
+                      prev.events,
+                      'TAMPER',
+                      `Manual clock skew detected (${Math.round(skew / 1000)}s vs network UTC) — staying locked`,
+                      netMs,
+                      prev.testingBypassEnabled
+                    ),
+                  }
+            );
           }
           return true;
         }
@@ -312,13 +321,13 @@ export function useProtectorStore() {
         let next = prev;
         let changed = false;
 
-        if (drift > CLOCK_DRIFT_THRESHOLD_MS && !prev.timeTamperDetected) {
+        if (drift > CLOCK_DRIFT_THRESHOLD_MS && !prev.timeTamperDetected && !prev.testingBypassEnabled) {
           const reason = `Clock jumped by ${Math.round(drift / 1000)}s relative to monotonic time`;
           next = {
             ...next,
             timeTamperDetected: true,
             timeTamperReason: reason,
-            events: appendLog(next.events, 'TAMPER', `Tamper attempt logged: ${reason} — staying locked`, monoNow),
+            events: appendLog(next.events, 'TAMPER', `Tamper attempt logged: ${reason} — staying locked`, monoNow, next.testingBypassEnabled),
           };
           changed = true;
         }
@@ -342,7 +351,8 @@ export function useProtectorStore() {
               next.events,
               'TIER 1',
               `ACTIVATED Session Times | Old: ${oldStr} | New: ${newStr} | Saved: ${ps.savedAtSast} | Scheduled: ${ps.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
-              monoNow
+              monoNow,
+              next.testingBypassEnabled
             ),
           };
           changed = true;
@@ -378,7 +388,8 @@ export function useProtectorStore() {
                 nextEvents,
                 'TIER 1',
                 `ACTIVATED ${BYPASS_REQUEST_META[key].label} | Old: LOCKED | New: CLEARED | Saved: ${ctrl.savedAtSast} | Scheduled: ${ctrl.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
-                monoNow
+                monoNow,
+                next.testingBypassEnabled
               );
             } else {
               updatedGuards[key] = {
@@ -394,7 +405,8 @@ export function useProtectorStore() {
                 nextEvents,
                 'TIER 1',
                 `ACTIVATED ${BYPASS_REQUEST_META[key].label} | Old: ON | New: OFF | Saved: ${ctrl.savedAtSast} | Scheduled: ${ctrl.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
-                monoNow
+                monoNow,
+                next.testingBypassEnabled
               );
             }
           }
@@ -412,7 +424,10 @@ export function useProtectorStore() {
 
         // 3. Auto-apply Tier 2 items strictly at next London start (never NY, never mid-session)
         const evalNow = evaluateSastSession(monoNow, next.activeRules);
-        const safeToPromote = evalNow.sessionType === 'CLOSED' || next.accountMode === 'NONE';
+        const safeToPromote =
+          evalNow.sessionType === 'CLOSED' ||
+          next.accountMode === 'NONE' ||
+          next.sessionKey !== evalNow.sessionKey;
         if (safeToPromote) {
           const keys = Object.keys(next.pendingTier2Items) as Tier2FieldKey[];
           let rulesNext = next.activeRules;
@@ -435,7 +450,8 @@ export function useProtectorStore() {
                 eventsT2,
                 getTier2Category(k),
                 `ACTIVATED ${item.label} | Old: ${oldVal} | New: ${item.displayValue} | Saved: ${item.savedAtSast} | Scheduled: ${item.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
-                monoNow
+                monoNow,
+                next.testingBypassEnabled
               );
             }
           }
@@ -464,7 +480,8 @@ export function useProtectorStore() {
                 next.events,
                 'FOMO',
                 `ACTIVATED FOMO Protection | Old: ON | New: OFF | Saved: ${next.fomoSavedAtSast || 'unknown'} | Scheduled: ${next.fomoPendingOffLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
-                monoNow
+                monoNow,
+                next.testingBypassEnabled
               ),
             };
             changed = true;
@@ -492,7 +509,7 @@ export function useProtectorStore() {
         ...prev,
         sessionKey: sessionEval.sessionKey,
         accountMode: 'LIVE_ACCOUNT',
-        events: appendLog(prev.events, 'MODE', 'Prop Firm mode OFF — session locked to LIVE ACCOUNT', getMonotonicNow()),
+        events: appendLog(prev.events, 'MODE', 'Prop Firm mode OFF — session locked to LIVE ACCOUNT', getMonotonicNow(), prev.testingBypassEnabled),
       }));
     }
   }, [sessionEval.sessionKey, sessionEval.sessionType, state.sessionKey, state.activeRules.propFirmModeEnabled, state.accountMode, getMonotonicNow]);
@@ -505,7 +522,7 @@ export function useProtectorStore() {
         return {
           ...prev,
           permissions: { ...prev.permissions, [key]: updated },
-          events: appendLog(prev.events, 'PERMISSION', `${label} set to ${updated ? 'ON' : 'OFF'} (web preview)`, current),
+          events: appendLog(prev.events, 'PERMISSION', `${label} set to ${updated ? 'ON' : 'OFF'} (web preview)`, current, prev.testingBypassEnabled),
         };
       });
     },
@@ -522,7 +539,7 @@ export function useProtectorStore() {
         ...prev,
         protectionStarted: true,
         sessionKey: sessionEval.sessionKey,
-        events: appendLog(prev.events, 'SYSTEM', 'Protection started in preview', current),
+        events: appendLog(prev.events, 'SYSTEM', 'Protection started in preview', current, prev.testingBypassEnabled),
       };
     });
     return ok;
@@ -539,7 +556,7 @@ export function useProtectorStore() {
           ...prev,
           sessionKey: sessionEval.sessionKey,
           accountMode: mode,
-          events: appendLog(prev.events, 'MODE', `Session mode locked to ${label} for ${sessionEval.sessionLabel}`, current),
+          events: appendLog(prev.events, 'MODE', `Session mode locked to ${label} for ${sessionEval.sessionLabel}`, current, prev.testingBypassEnabled),
         };
       });
     },
@@ -568,7 +585,8 @@ export function useProtectorStore() {
             prev.fomoPendingOff
               ? `CANCELLED Pending FOMO Protection OFF | Active stays: ON | Cancelled at: ${savedSast}`
               : `ACTIVATED FOMO Protection | Old: OFF | New: ON (immediate) | Saved: ${savedSast} | Activated: ${savedSast}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         }));
         return { ok: true, message: 'FOMO Protection is ON immediately.' };
@@ -591,7 +609,8 @@ export function useProtectorStore() {
             prev.events,
             'FOMO',
             `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} FOMO Protection | Old: ON | New: OFF | Saved: ${savedSast} | Applies: ${appliesLabel}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
@@ -617,7 +636,8 @@ export function useProtectorStore() {
           prev.events,
           'FOMO',
           `CANCELLED Pending FOMO Protection | Active stays: ON | Cancelled Pending: OFF (was ${prev.fomoPendingOffLabelSast}) | At: ${cancelledSast}`,
-          current
+          current,
+          prev.testingBypassEnabled
         ),
       };
     });
@@ -652,7 +672,8 @@ export function useProtectorStore() {
               prev.events,
               getTier2Category(key),
               `CANCELLED Pending ${label} (matches Active ${oldActive}) | Cancelled at: ${savedSast}`,
-              current
+              current,
+              prev.testingBypassEnabled
             ),
           };
         }
@@ -676,7 +697,8 @@ export function useProtectorStore() {
             prev.events,
             getTier2Category(key),
             `${alreadyPending ? 'PENDING RESTARTED' : 'PENDING SAVED'} ${label} | Old: ${oldActive} | New: ${displayValue} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
@@ -703,7 +725,8 @@ export function useProtectorStore() {
             prev.events,
             getTier2Category(key),
             `CANCELLED Pending ${item.label} | Active stays: ${oldActive} | Cancelled Pending: ${item.displayValue} (was ${item.appliesLabelSast}) | At: ${cancelledSast}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
@@ -743,7 +766,8 @@ export function useProtectorStore() {
               prev.events,
               'TIER 1',
               `CANCELLED Pending Session Times (matches Active: ${oldStr}) | At: ${savedSast}`,
-              current
+              current,
+              prev.testingBypassEnabled
             ),
           };
         }
@@ -766,7 +790,8 @@ export function useProtectorStore() {
             prev.events,
             'TIER 1',
             `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} Session Times | Old: ${oldStr} | New: ${newStr} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
@@ -790,7 +815,8 @@ export function useProtectorStore() {
           prev.events,
           'TIER 1',
           `CANCELLED Pending Session Times | Active stays: London ${a.londonStart}-${a.londonEnd}, NY ${a.newYorkStart}-${a.newYorkEnd} | Cancelled Pending: London ${ps.londonStart}-${ps.londonEnd}, NY ${ps.newYorkStart}-${ps.newYorkEnd} | At: ${cancelledSast}`,
-          current
+          current,
+          prev.testingBypassEnabled
         ),
       };
     });
@@ -827,7 +853,8 @@ export function useProtectorStore() {
               ctrl.pendingOff
                 ? `CANCELLED Pending ${label} OFF | Active stays: ON | At: ${savedSast}`
                 : `ACTIVATED ${label} | Old: OFF | New: ON (immediate) | Saved: ${savedSast} | Activated: ${savedSast}`,
-              current
+              current,
+              prev.testingBypassEnabled
             ),
           };
         });
@@ -857,7 +884,8 @@ export function useProtectorStore() {
             prev.events,
             'TIER 1',
             `${restarted ? 'PENDING RESTARTED' : 'PENDING SAVED'} ${label} | Old: ${key === 'TIME_CHANGE' ? 'LOCKED' : 'ON'} | New: ${key === 'TIME_CHANGE' ? 'CLEARED' : 'OFF'} | Saved: ${savedSast} | Applies: ${appliesLabel}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
@@ -891,13 +919,115 @@ export function useProtectorStore() {
             prev.events,
             'TIER 1',
             `CANCELLED Pending ${label} | Active stays: ${key === 'TIME_CHANGE' ? 'LOCKED' : 'ON'} | Cancelled was: ${ctrl.appliesLabelSast} | At: ${cancelledSast}`,
-            current
+            current,
+            prev.testingBypassEnabled
           ),
         };
       });
     },
     [getMonotonicNow]
   );
+
+  // ---- TEMPORARY TESTING BYPASS (DEFAULT OFF; SUPPRESSES LOGS & LOCKS) ----
+  const setTestingBypass = useCallback((enabled: boolean) => {
+    setState((prev) => ({
+      ...prev,
+      testingBypassEnabled: enabled,
+    }));
+  }, []);
+
+  const applyAllPendingNowForTesting = useCallback((): string => {
+    if (!state.testingBypassEnabled) {
+      return 'Enable Temporary Testing Bypass first.';
+    }
+    let count = 0;
+    if (state.pendingSessionTimes) count += 1;
+    count += Object.keys(state.pendingTier2Items).length;
+    for (const key of GUARD_CONTROL_KEYS) {
+      if (state.guardControls[key].pendingOff) count += 1;
+    }
+    if (state.fomoPendingOff) count += 1;
+
+    setState((prev) => {
+      if (!prev.testingBypassEnabled) return prev;
+      let nextRules = prev.activeRules;
+      if (prev.pendingSessionTimes) {
+        const ps = prev.pendingSessionTimes;
+        nextRules = {
+          ...nextRules,
+          londonStart: ps.londonStart,
+          londonEnd: ps.londonEnd,
+          newYorkStart: ps.newYorkStart,
+          newYorkEnd: ps.newYorkEnd,
+        };
+      }
+      for (const k of Object.keys(prev.pendingTier2Items) as Tier2FieldKey[]) {
+        const item = prev.pendingTier2Items[k];
+        if (item) {
+          nextRules = applyTier2ItemToRules(nextRules, item);
+        }
+      }
+
+      const nextGuards = { ...prev.guardControls };
+      let nextTamper = prev.timeTamperDetected;
+      let nextTamperReason = prev.timeTamperReason;
+      for (const key of GUARD_CONTROL_KEYS) {
+        const ctrl = nextGuards[key];
+        if (ctrl.pendingOff) {
+          if (key === 'TIME_CHANGE') {
+            nextGuards[key] = {
+              ...ctrl,
+              active: true,
+              pendingOff: false,
+              savedAtEpochMs: 0,
+              savedAtSast: '',
+              appliesAtEpochMs: 0,
+              appliesLabelSast: '',
+            };
+            nextTamper = false;
+            nextTamperReason = '';
+          } else {
+            nextGuards[key] = {
+              ...ctrl,
+              active: false,
+              pendingOff: false,
+              savedAtEpochMs: 0,
+              savedAtSast: '',
+              appliesAtEpochMs: 0,
+              appliesLabelSast: '',
+            };
+          }
+        }
+      }
+
+      return {
+        ...prev,
+        activeRules: nextRules,
+        pendingSessionTimes: null,
+        pendingTier2Items: {},
+        guardControls: nextGuards,
+        timeTamperDetected: nextTamper,
+        timeTamperReason: nextTamperReason,
+        fomoProtectionEnabled: prev.fomoPendingOff ? false : prev.fomoProtectionEnabled,
+        fomoPendingOff: false,
+        fomoSavedAtEpochMs: 0,
+        fomoSavedAtSast: '',
+        fomoPendingOffDateSast: '',
+        fomoPendingOffEpochMs: 0,
+        fomoPendingOffLabelSast: '',
+      };
+    });
+
+    return count > 0
+      ? `Applied ${count} pending change${count === 1 ? '' : 's'} immediately (unlogged).`
+      : 'No pending changes to apply.';
+  }, [
+    state.testingBypassEnabled,
+    state.pendingSessionTimes,
+    state.pendingTier2Items,
+    state.guardControls,
+    state.fomoPendingOff,
+  ]);
 
   const requiredReady =
     state.permissions.accessibilityEnabled && state.permissions.overlayGranted;
@@ -920,6 +1050,8 @@ export function useProtectorStore() {
     cancelPendingSessionTimes,
     saveGuardProtection,
     cancelPendingGuardProtection,
+    setTestingBypass,
+    applyAllPendingNowForTesting,
     syncNetworkUtc,
   };
 }
