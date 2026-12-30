@@ -33,10 +33,10 @@ enum class OverlayType {
 }
 
 enum class BypassRequestType(val label: String, val description: String) {
-    UNINSTALL("Uninstall Protection", "Blocks uninstall confirmation & Device Admin deactivation pages."),
-    DISABLE_ACCESSIBILITY("Accessibility Disable Protection", "Blocks turning off Accessibility Service in Settings."),
-    FORCE_STOP("Force Stop Protection", "Blocks App Info Force Stop page for The Protector."),
-    CLEAR_DATA("Clear Data / Storage Protection", "Blocks App Info Clear Storage / Clear Data page."),
+    UNINSTALL("Allow Deactivate / Uninstall", "Blocks Device Admin deactivation, App Info, Uninstall dialog & Accessibility disable. Opens a 30-min window 24h after Save."),
+    DISABLE_ACCESSIBILITY("Accessibility Disable Protection", "Blocks turning off Protector Accessibility Service in Settings. Opens a 30-min window 24h after Save."),
+    FORCE_STOP("Force Stop Protection", "Blocks App Info Force Stop / Disable for The Protector. Opens a 30-min window 24h after Save."),
+    CLEAR_DATA("Clear Data / Storage Protection", "Blocks App Info Clear Storage / Clear Data for The Protector. Opens a 30-min window 24h after Save."),
     SESSION_TIMES("Session Times", "London and New York session windows (applies 24h after Save)."),
     TIME_CHANGE("Time-Change Lock Review", "Clears manual clock-tamper lock automatically 24h after Save.")
 }
@@ -96,8 +96,16 @@ data class GuardControlState(
     val appliesElapsedMs: Long = 0L,
     val bootCount: Int = -1,
     val appliesLabelSast: String = "",
-    val remainingSeconds: Long = 0L
-)
+    val remainingSeconds: Long = 0L,
+    val windowExpiresAtEpochMs: Long = 0L,
+    val windowExpiresElapsedMs: Long = 0L,
+    val windowExpiresBootCount: Int = -1,
+    val windowExpiresLabelSast: String = "",
+    val windowRemainingSeconds: Long = 0L
+) {
+    val isAllowedWindowOpen: Boolean
+        get() = !active && windowExpiresAtEpochMs > 0L
+}
 
 data class Mt5Position(
     val signature: String,

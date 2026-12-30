@@ -208,6 +208,10 @@ class ProtectorDataStore(private val context: Context) {
             obj.put("appliesElapsedMs", state.appliesElapsedMs)
             obj.put("bootCount", state.bootCount)
             obj.put("appliesLabelSast", state.appliesLabelSast)
+            obj.put("windowExpiresAtEpochMs", state.windowExpiresAtEpochMs)
+            obj.put("windowExpiresElapsedMs", state.windowExpiresElapsedMs)
+            obj.put("windowExpiresBootCount", state.windowExpiresBootCount)
+            obj.put("windowExpiresLabelSast", state.windowExpiresLabelSast)
             root.put(type.name, obj)
         }
         context.protectorPrefs.edit { p ->
@@ -279,7 +283,11 @@ class ProtectorDataStore(private val context: Context) {
                         appliesAtEpochMs = obj.optLong("appliesAtEpochMs", 0L),
                         appliesElapsedMs = obj.optLong("appliesElapsedMs", 0L),
                         bootCount = obj.optInt("bootCount", -1),
-                        appliesLabelSast = obj.optString("appliesLabelSast", "")
+                        appliesLabelSast = obj.optString("appliesLabelSast", ""),
+                        windowExpiresAtEpochMs = obj.optLong("windowExpiresAtEpochMs", 0L),
+                        windowExpiresElapsedMs = obj.optLong("windowExpiresElapsedMs", 0L),
+                        windowExpiresBootCount = obj.optInt("windowExpiresBootCount", -1),
+                        windowExpiresLabelSast = obj.optString("windowExpiresLabelSast", "")
                     )
                 }
                 defaults

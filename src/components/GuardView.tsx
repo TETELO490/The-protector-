@@ -204,28 +204,38 @@ export function GuardView({
               const ctrl = state.guardControls[key];
               const meta = BYPASS_REQUEST_META[key];
               const isTimeChange = key === 'TIME_CHANGE';
+              const windowOpen = !isTimeChange && !ctrl.active && (ctrl.windowExpiresAtEpochMs ?? 0) > 0;
               const remSec = ctrl.pendingOff
                 ? Math.max(0, Math.ceil((ctrl.appliesAtEpochMs - trustedNowMs) / 1000))
+                : 0;
+              const winRemSec = windowOpen
+                ? Math.max(0, Math.ceil(((ctrl.windowExpiresAtEpochMs ?? 0) - trustedNowMs) / 1000))
                 : 0;
               const activeLabel = isTimeChange
                 ? state.timeTamperDetected
                   ? 'LOCKED'
                   : 'VERIFIED'
-                : ctrl.active
-                  ? 'ON'
-                  : 'OFF';
+                : windowOpen
+                  ? 'Allowed (30-min window)'
+                  : ctrl.active
+                    ? 'Blocked'
+                    : 'Allowed';
               const activeColor = isTimeChange
                 ? state.timeTamperDetected
                   ? 'text-[#FF4D4F]'
                   : 'text-[#2ECC71]'
-                : ctrl.active
-                  ? 'text-[#2ECC71]'
-                  : 'text-[#94A3B8]';
+                : windowOpen
+                  ? 'text-[#FFAB40]'
+                  : ctrl.active
+                    ? 'text-[#2ECC71]'
+                    : 'text-[#94A3B8]';
 
               return (
                 <div
                   key={key}
-                  className="rounded-lg bg-[#0C0E12]/75 border border-[#283040] p-4 space-y-2.5"
+                  className={`rounded-lg bg-[#0C0E12]/75 border p-4 space-y-2.5 ${
+                    windowOpen ? 'border-[#FF4D4F]' : ctrl.pendingOff ? 'border-[#FFAB40]' : 'border-[#283040]'
+                  }`}
                 >
                   <div className="space-y-0.5">
                     <div className="text-sm font-semibold text-[#F1F5F9]">{meta.label}</div>
@@ -235,10 +245,16 @@ export function GuardView({
                     </div>
                   </div>
 
+                  {windowOpen && (
+                    <div className="rounded-md bg-[#2A1214] border border-[#FF4D4F]/60 px-3 py-2 text-xs font-mono-tabular font-bold text-[#FF4D4F]">
+                      Window closes automatically at: {ctrl.windowExpiresLabelSast} ({formatCountdown(winRemSec)} left)
+                    </div>
+                  )}
+
                   {ctrl.pendingOff && (
                     <div className="rounded-md bg-[#1F1A12] border border-[#FFAB40]/45 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                       <span className="text-xs font-mono-tabular text-[#FFAB40]">
-                        Pending: {isTimeChange ? 'CLEARED' : 'OFF'} | Applies: {ctrl.appliesLabelSast} ({formatCountdown(remSec)} left)
+                        Active: {activeLabel} | Pending: {isTimeChange ? 'CLEARED' : 'Allowed'} | Applies: {ctrl.appliesLabelSast} ({formatCountdown(remSec)} left)
                       </span>
                       <button
                         type="button"
@@ -246,7 +262,7 @@ export function GuardView({
                           onCancelPendingGuardProtection(key);
                           setFeedbackMap((prev) => ({
                             ...prev,
-                            [key]: `Cancelled pending change — Active stays ${activeLabel}.`,
+                            [key]: `Cancelled pending request — Active stays ${activeLabel}.`,
                           }));
                         }}
                         className="px-3 py-1.5 rounded-md bg-[#1B202B] border border-[#2ECC71]/60 text-[#2ECC71] text-[11px] font-bold hover:bg-[#2ECC71]/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -270,7 +286,7 @@ export function GuardView({
                         }}
                         className="min-h-[38px] px-4 py-1.5 rounded-lg bg-[#2ECC71] text-black text-xs font-bold hover:bg-[#27AE60] transition-colors cursor-pointer"
                       >
-                        Turn ON (Now)
+                        Re-Block Now
                       </button>
                     )}
 
@@ -287,7 +303,7 @@ export function GuardView({
                           ? 'Save & Restart 24h Timer'
                           : isTimeChange
                             ? 'Save Clear Tamper Lock (+24h)'
-                            : 'Save OFF (+24h)'}
+                            : 'Save / Request Allow (+24h)'}
                       </button>
                     ) : null}
                   </div>

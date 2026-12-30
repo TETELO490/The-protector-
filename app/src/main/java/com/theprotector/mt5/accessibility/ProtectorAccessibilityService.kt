@@ -25,14 +25,39 @@ class ProtectorAccessibilityService : AccessibilityService() {
     private val guardedSystemPackages = setOf(
         "com.android.settings",
         "com.samsung.android.settings",
+        "com.android.settings.intelligence",
+        "com.google.android.settings.intelligence",
         "com.miui.securitycenter",
         "com.coloros.settings",
         "com.oplus.settings",
+        "com.heytap.settings",
         "com.huawei.systemmanager",
+        "com.vivo.settings",
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
-        "com.samsung.android.packageinstaller"
+        "com.samsung.android.packageinstaller",
+        "com.oplus.packageinstaller",
+        "com.miui.packageinstaller",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.samsung.android.lool",
+        "com.samsung.android.sm"
     )
+
+    private val protectorIdentifiers = listOf(
+        "com.theprotector.mt5",
+        "com.theprotector.mt5.admin",
+        "the protector",
+        "protector mt5 watcher",
+        "protector admin"
+    )
+
+    private fun isGuardedSystemPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower in guardedSystemPackages ||
+            lower.contains("packageinstaller") ||
+            lower.endsWith(".settings")
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -47,6 +72,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
         scope.launch {
+            app.repository.initialize()
             app.repository.onAccessibilityStateChanged(enabled = true)
         }
     }
@@ -68,19 +94,47 @@ class ProtectorAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
 
         // 1. Guard Android Settings / Package Installer against bypassing The Protector
-        if (pkg in guardedSystemPackages) {
+        if (isGuardedSystemPackage(pkg)) {
             if (findVisibleTradingWindowPackage() == null) {
                 scope.launch {
                     app.repository.onTradingAppExitedForeground()
                 }
             }
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-                now - lastSettingsCheckMs < 200L
-            ) {
+            val eventClass = event.className?.toString().orEmpty()
+            val isInstantEvent = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            if (!isInstantEvent && now - lastSettingsCheckMs < 80L) {
                 return
             }
             lastSettingsCheckMs = now
-            checkProtectedSettingsPage(app, pkg)
+            checkProtectedSettingsPage(app, pkg, eventClass)
+            return
+        }
+
+        // 1b. Ignore our own overlay window events so taking focus over MT5 never removes the lock overlay!
+        val eventClassName = event.className?.toString().orEmpty()
+        if (pkg == packageName) {
+            // Only clear MT5 overlay if the user actually opened The Protector MainActivity itself
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventClassName.endsWith("MainActivity")
+            ) {
+                scope.launch {
+                    app.repository.onProtectedSettingsExited()
+                    app.repository.onTradingAppExitedForeground()
+                }
+            }
+            return
+        }
+
+        // 1c. Ignore transient SystemUI (status bar, volume bar, shade, nav gestures) & keyboard/IME events
+        val pkgLower = pkg.lowercase()
+        if (pkgLower == "com.android.systemui" ||
+            pkgLower.contains("inputmethod") ||
+            pkgLower.contains("honeyboard") ||
+            pkgLower.contains("gboard") ||
+            pkgLower.contains("swiftkey") ||
+            pkgLower.contains(".ime")
+        ) {
             return
         }
 
@@ -88,7 +142,13 @@ class ProtectorAccessibilityService : AccessibilityService() {
         val visibleTradingPkg = findVisibleTradingWindowPackage()
         val isTradingEvent = pkg in MONITORED_TRADING_PACKAGES
         if (!isTradingEvent && visibleTradingPkg == null) {
-            // Immediately clear overlays when foreground app is not MT5/MT4 (works even without Usage Access)
+            // While a full-screen lock overlay is covering MT5, only clear it when the user genuinely
+            // switches to another app (TYPE_WINDOW_STATE_CHANGED), never on noisy content/window events
+            // emitted because our own overlay took focus over MT5.
+            val overlayActive = app.repository.isFullLockOverlayActive()
+            if (overlayActive && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                return
+            }
             scope.launch {
                 app.repository.onProtectedSettingsExited()
                 app.repository.onTradingAppExitedForeground()
@@ -189,58 +249,131 @@ class ProtectorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun checkProtectedSettingsPage(app: ProtectorApp, pkg: String) {
-        val root = try {
-            rootInActiveWindow
-        } catch (_: Exception) {
-            null
-        } ?: return
-
-        val detectedReason = try {
-            val texts = mutableListOf<String>()
-            collectSmallTextTree(root, texts, 0)
-            val joined = texts.joinToString(" ").lowercase()
-
-            val mentionsProtector = joined.contains("the protector") ||
-                joined.contains("com.theprotector.mt5") ||
-                joined.contains("protector mt5 watcher")
-
-            if (!mentionsProtector) {
-                null
-            } else {
-                val deviceAdminActive = PermissionChecker.isDeviceAdminEnabled(this)
-                val isDeviceAdminActivateScreen = !deviceAdminActive &&
-                    !pkg.contains("packageinstaller") &&
-                    (joined.contains("device admin") || joined.contains("activate this device admin")) &&
-                    !joined.contains("force stop") &&
-                    !joined.contains("clear storage") &&
-                    !joined.contains("clear data")
-                val isDeviceAdminDeactivateScreen = joined.contains("deactivate") ||
-                    joined.contains("remove active admin") ||
-                    (deviceAdminActive && joined.contains("device admin") && !joined.contains("activate this device admin"))
-
-                when {
-                    isDeviceAdminActivateScreen -> null
-                    pkg.contains("packageinstaller") && joined.contains("uninstall") -> "Uninstall The Protector"
-                    joined.contains("force stop") || joined.contains("clear storage") || joined.contains("clear data") ->
-                        "App Info (Force Stop / Clear Data / Uninstall)"
-                    joined.contains("protector mt5 watcher") || joined.contains("accessibility") ->
-                        "Accessibility Service Settings"
-                    isDeviceAdminDeactivateScreen ->
-                        "Device Admin Settings"
-                    joined.contains("uninstall") -> "Uninstall Confirmation"
-                    else -> null
+    private fun checkProtectedSettingsPage(app: ProtectorApp, pkg: String, eventClass: String) {
+        val texts = mutableListOf<String>()
+        val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+        if (activeRoot != null) {
+            try {
+                collectSmallTextTree(activeRoot, texts, 0)
+            } finally {
+                @Suppress("DEPRECATION")
+                activeRoot.recycle()
+            }
+        }
+        // Also scan all interactive windows so dialogs / pop-up sheets cannot evade detection
+        try {
+            val allWindows = windows
+            if (allWindows != null) {
+                for (win in allWindows) {
+                    val root = win.root ?: continue
+                    try {
+                        val winPkg = root.packageName?.toString().orEmpty()
+                        if (isGuardedSystemPackage(winPkg)) {
+                            collectSmallTextTree(root, texts, 0)
+                        }
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        root.recycle()
+                    }
                 }
             }
-        } finally {
-            @Suppress("DEPRECATION")
-            root.recycle()
+        } catch (_: Exception) {
         }
 
-        scope.launch {
-            if (detectedReason != null) {
-                app.repository.onProtectedSettingsPageDetected(detectedReason)
-            } else {
+        if (texts.isEmpty() && eventClass.isBlank()) return
+
+        val joined = texts.joinToString(" ").lowercase()
+        val pkgLower = pkg.lowercase()
+        val classLower = eventClass.lowercase()
+
+        // Strictly Protector-only check: NEVER block App Info or settings for MT5 or any other app
+        val mentionsProtector = protectorIdentifiers.any { joined.contains(it) }
+        if (!mentionsProtector) {
+            scope.launch { app.repository.onProtectedSettingsExited() }
+            return
+        }
+
+        // Extra safety: if another trading app package is explicitly named and Protector package is not, allow it
+        val mentionsOtherTradingApp = joined.contains("net.metaquotes.metatrader") ||
+            (joined.contains("metatrader 5") && !joined.contains("com.theprotector.mt5") && !joined.contains("protector mt5 watcher")) ||
+            (joined.contains("metatrader 4") && !joined.contains("com.theprotector.mt5") && !joined.contains("protector mt5 watcher"))
+        if (mentionsOtherTradingApp && !joined.contains("com.theprotector.mt5") && !joined.contains("protector mt5 watcher")) {
+            scope.launch { app.repository.onProtectedSettingsExited() }
+            return
+        }
+
+        val deviceAdminActive = PermissionChecker.isDeviceAdminEnabled(this)
+
+        val isDeviceAdminScreen = classLower.contains("deviceadminadd") ||
+            classLower.contains("deviceadminsettings") ||
+            joined.contains("device admin") ||
+            joined.contains("device administrator") ||
+            joined.contains("deactivate") ||
+            joined.contains("remove active admin") ||
+            joined.contains("turn off admin")
+
+        val isUninstallDialog = pkgLower.contains("packageinstaller") ||
+            classLower.contains("uninstall") ||
+            joined.contains("do you want to uninstall") ||
+            joined.contains("uninstall this app") ||
+            (joined.contains("uninstall") && joined.contains("cancel") && !isDeviceAdminScreen)
+
+        val isAppInfoScreen = classLower.contains("installedappdetails") ||
+            classLower.contains("appinfodashboard") ||
+            classLower.contains("appinfoactivity") ||
+            classLower.contains("applicationdetails") ||
+            classLower.contains("appstoragesettings") ||
+            joined.contains("force stop") ||
+            joined.contains("clear storage") ||
+            joined.contains("clear data") ||
+            joined.contains("storage & cache") ||
+            (joined.contains("disable") && joined.contains("uninstall"))
+
+        // Only block Protector's own Accessibility detail/toggle screen, NOT the general Installed Apps list
+        val isAccessibilityToggleScreen = classLower.contains("toggleaccessibilityservice") ||
+            classLower.contains("accessibilityservicepreference") ||
+            classLower.contains("accessibilitydetails") ||
+            ((joined.contains("protector mt5 watcher") || (joined.contains("the protector") && joined.contains("accessibility"))) &&
+                (joined.contains("use service") ||
+                    joined.contains("use the protector") ||
+                    joined.contains("shortcut") ||
+                    joined.contains("turn off") ||
+                    joined.contains("stop") ||
+                    joined.contains("allow restricted")))
+
+        val isDeviceAdminActivatePrompt = !deviceAdminActive &&
+            isDeviceAdminScreen &&
+            !joined.contains("deactivate") &&
+            !joined.contains("remove active admin") &&
+            !pkgLower.contains("packageinstaller") &&
+            !isAppInfoScreen
+
+        val isDeviceAdminDeactivateScreen = isDeviceAdminScreen && !isDeviceAdminActivatePrompt &&
+            (deviceAdminActive || joined.contains("deactivate") || joined.contains("remove active admin") || joined.contains("turn off admin"))
+
+        val detectedReason = when {
+            isDeviceAdminActivatePrompt -> null
+            isDeviceAdminDeactivateScreen -> "Device Admin Deactivation Screen ($pkg / $eventClass)"
+            isUninstallDialog -> "Uninstall Confirmation Dialog ($pkg / $eventClass)"
+            isAppInfoScreen -> "App Info Screen — Force Stop / Clear Data / Uninstall / Disable ($pkg / $eventClass)"
+            isAccessibilityToggleScreen -> "Accessibility Service Toggle Screen ($pkg / $eventClass)"
+            else -> null
+        }
+
+        if (detectedReason != null) {
+            // Synchronous check so we kick off protected Android 12-15 Settings screens immediately
+            // (Android hides TYPE_APPLICATION_OVERLAY over Settings via HIDE_NON_SYSTEM_OVERLAY_WINDOWS)
+            if (app.repository.isProtectedScreenCurrentlyBlocked(detectedReason)) {
+                val wentHome = performGlobalAction(GLOBAL_ACTION_HOME)
+                if (!wentHome) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                scope.launch {
+                    app.repository.onProtectedSettingsPageDetected(detectedReason)
+                }
+            }
+        } else {
+            scope.launch {
                 app.repository.onProtectedSettingsExited()
             }
         }

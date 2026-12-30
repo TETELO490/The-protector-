@@ -254,13 +254,16 @@ fun ProtectionScreen(
         GUARD_CONTROL_TYPES.forEach { type ->
             val ctrl = state.guardControls[type] ?: GuardControlState(type = type, active = true)
             val isTimeChange = type == BypassRequestType.TIME_CHANGE
+            val windowOpen = !isTimeChange && ctrl.isAllowedWindowOpen
             val activeLabel = when {
                 isTimeChange -> if (state.timeIntegrity.tamperDetected) "LOCKED" else "VERIFIED"
-                ctrl.active -> "ON"
-                else -> "OFF"
+                windowOpen -> "Allowed (30-min window)"
+                ctrl.active -> "Blocked"
+                else -> "Allowed"
             }
             val activeColor = when {
                 isTimeChange -> if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen
+                windowOpen -> EmberAmber
                 ctrl.active -> SafeGreen
                 else -> TextSecondary
             }
@@ -269,16 +272,33 @@ fun ProtectionScreen(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = BorderStroke(1.dp, if (ctrl.pendingOff) EmberAmber else BorderSubtle)
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        windowOpen -> DangerRed
+                        ctrl.pendingOff -> EmberAmber
+                        else -> BorderSubtle
+                    }
+                )
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(type.label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text(type.description, color = TextSecondary, fontSize = 11.sp)
                     Text("Active: $activeLabel", color = activeColor, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
 
+                    if (windowOpen) {
+                        Text(
+                            text = "Window closes automatically at: ${ctrl.windowExpiresLabelSast} (${SessionClock.formatCountdown(ctrl.windowRemainingSeconds)} left)",
+                            color = DangerRed,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
                     if (ctrl.pendingOff) {
                         Text(
-                            text = "Pending: ${if (isTimeChange) "CLEARED" else "OFF"} | Applies: ${ctrl.appliesLabelSast} (${SessionClock.formatCountdown(ctrl.remainingSeconds)} left)",
+                            text = "Active: $activeLabel | Pending: ${if (isTimeChange) "CLEARED" else "Allowed"} | Applies: ${ctrl.appliesLabelSast} (${SessionClock.formatCountdown(ctrl.remainingSeconds)} left)",
                             color = EmberAmber,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
@@ -286,7 +306,7 @@ fun ProtectionScreen(
                         OutlinedButton(
                             onClick = {
                                 onCancelPendingGuardProtection(type)
-                                lastGuardFeedback = lastGuardFeedback + (type to "Cancelled pending change — Active stays $activeLabel.")
+                                lastGuardFeedback = lastGuardFeedback + (type to "Cancelled pending request — Active stays $activeLabel.")
                             },
                             modifier = Modifier.fillMaxWidth().height(38.dp),
                             shape = RoundedCornerShape(8.dp),
@@ -311,7 +331,7 @@ fun ProtectionScreen(
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SafeGreen)
                         ) {
-                            Text("TURN ON (NOW)", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("RE-BLOCK NOW", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -330,7 +350,7 @@ fun ProtectionScreen(
                                 text = when {
                                     ctrl.pendingOff -> "SAVE & RESTART 24H TIMER"
                                     isTimeChange -> "SAVE CLEAR TAMPER LOCK (+24H)"
-                                    else -> "SAVE OFF (+24H)"
+                                    else -> "SAVE / REQUEST ALLOW (+24H)"
                                 },
                                 color = Color.White,
                                 fontSize = 12.sp,

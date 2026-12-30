@@ -75,9 +75,10 @@ class ProtectorForegroundService : Service() {
                         break
                     }
 
-                    val fgPkg = queryForegroundPackageViaUsageStats()
-                    val tradingInForeground: Boolean? = if (fgPkg != null) {
-                        fgPkg in MONITORED_TRADING_PACKAGES
+                    val accessibilityOn = PermissionChecker.isAccessibilityServiceEnabled(this@ProtectorForegroundService)
+                    val tradingInForeground: Boolean? = if (!accessibilityOn) {
+                        val fgPkg = queryForegroundPackageViaUsageStats()
+                        if (fgPkg != null) fgPkg in MONITORED_TRADING_PACKAGES else null
                     } else {
                         null
                     }

@@ -51,11 +51,25 @@ class ProtectorRepository(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mutex = Mutex()
 
-    private val overlayController = OverlayController(context) { chosenMode ->
-        scope.launch {
-            selectAccountMode(chosenMode)
+    private val overlayController = OverlayController(
+        context = context,
+        onModeChosen = { chosenMode ->
+            scope.launch {
+                selectAccountMode(chosenMode)
+            }
+        },
+        onUserDismissedOverlay = {
+            scope.launch {
+                mutex.withLock {
+                    latestSnapshot = latestSnapshot.copy(isMt5Foreground = false)
+                    blockedSettingsReason = null
+                    lastSettingsBlockElapsedMs = 0L
+                    currentOverlayType = OverlayType.NONE
+                    evaluateLocked(false, null, null)
+                }
+            }
         }
-    }
+    )
 
     private val _uiState = MutableStateFlow(ProtectorUiState())
     val uiState: StateFlow<ProtectorUiState> = _uiState.asStateFlow()
@@ -74,9 +88,45 @@ class ProtectorRepository(private val context: Context) {
     @Volatile
     private var testingBypassCached: Boolean = false
 
+    @Volatile
+    private var protectionStartedCached: Boolean = false
+
+    @Volatile
+    private var guardControlsCached: Map<BypassRequestType, GuardControlState> =
+        GUARD_CONTROL_TYPES.associateWith { GuardControlState(type = it, active = true) }
+
+    @Volatile
+    private var lastSettingsBlockElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastLoggedBlockReason: String? = null
+
+    @Volatile
+    private var lastLoggedBlockElapsedMs: Long = 0L
+
+    @Volatile
+    private var currentOverlayType: OverlayType = OverlayType.NONE
+
+    fun isFullLockOverlayActive(): Boolean {
+        return when (currentOverlayType) {
+            OverlayType.ACCESSIBILITY_OFF_LOCK,
+            OverlayType.SETTINGS_PROTECT_BLOCK,
+            OverlayType.TIME_TAMPER_LOCK,
+            OverlayType.OUTSIDE_SESSION_LOCK,
+            OverlayType.SESSION_FULL_LOCK,
+            OverlayType.MODE_PROMPT,
+            OverlayType.MONITOR_NEW_ORDER_BLOCK,
+            OverlayType.PROP_SECOND_SETUP_BLOCK -> true
+            else -> false
+        }
+    }
+
     companion object {
         const val TIER1_DELAY_MS = 24L * 60L * 60L * 1000L // Exact 24h after Save
+        const val TIER1_ALLOW_WINDOW_MS = 30L * 60L * 1000L // 30-minute limited window after 24h
         const val NETWORK_SYNC_INTERVAL_MS = 10L * 60L * 1000L
+        private const val SETTINGS_OVERLAY_HOLD_MS = 3_000L
+        private const val SETTINGS_LOG_DEBOUNCE_MS = 2_000L
     }
 
     suspend fun initialize() = mutex.withLock {
@@ -124,18 +174,47 @@ class ProtectorRepository(private val context: Context) {
         evaluateLocked(snapshot.isMt5Foreground, snapshot, accessibilityEnabled)
     }
 
+    /**
+     * Fast synchronous check called directly inside AccessibilityService before dispatching
+     * coroutines, so GLOBAL_ACTION_HOME / overlay can fire instantaneously on Android 12-15.
+     */
+    fun isProtectedScreenCurrentlyBlocked(reason: String): Boolean {
+        if (testingBypassCached || !protectionStartedCached) return false
+        val app = context.applicationContext as? ProtectorApp
+        if (app?.isLicenseInitializedAndActive() != true) return false
+        return resolveGuardControlForSettingsReason(reason, guardControlsCached) != null
+    }
+
     suspend fun onProtectedSettingsPageDetected(reason: String) = mutex.withLock {
-        if (blockedSettingsReason != reason) {
-            blockedSettingsReason = reason
-            logEvent("ANTI_BYPASS", "Detected Settings page: $reason", System.currentTimeMillis())
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        blockedSettingsReason = reason
+        lastSettingsBlockElapsedMs = nowElapsed
+        val shouldLog = lastLoggedBlockReason != reason || (nowElapsed - lastLoggedBlockElapsedMs) >= SETTINGS_LOG_DEBOUNCE_MS
+        if (shouldLog) {
+            lastLoggedBlockReason = reason
+            lastLoggedBlockElapsedMs = nowElapsed
+            logEvent("ANTI_BYPASS", "BLOCKED protected screen: $reason", nowWall)
         }
         evaluateLocked(null, null, null)
     }
 
     suspend fun onProtectedSettingsExited() = mutex.withLock {
         if (blockedSettingsReason != null) {
+            val elapsedSinceBlock = SessionClock.elapsedRealtime() - lastSettingsBlockElapsedMs
+            if (elapsedSinceBlock < SETTINGS_OVERLAY_HOLD_MS) return@withLock
             blockedSettingsReason = null
             evaluateLocked(null, null, null)
+        }
+    }
+
+    fun clearSettingsBlockOverlayNow() {
+        blockedSettingsReason = null
+        lastSettingsBlockElapsedMs = 0L
+        scope.launch {
+            mutex.withLock {
+                evaluateLocked(null, null, null)
+            }
         }
     }
 
@@ -149,6 +228,7 @@ class ProtectorRepository(private val context: Context) {
     suspend fun forceClearAllOverlaysForExpiredLicense() = mutex.withLock {
         latestSnapshot = latestSnapshot.copy(isMt5Foreground = false)
         blockedSettingsReason = null
+        currentOverlayType = OverlayType.NONE
         mainHandler.post {
             overlayController.removeOverlay()
         }
@@ -490,22 +570,31 @@ class ProtectorRepository(private val context: Context) {
                 return@withLock true to "${type.label} is already ON."
             }
             guards[type] = GuardControlState(type = type, active = true)
+            guardControlsCached = guards.toMap()
             dataStore.saveGuardControls(guards)
             logEvent(
                 "TIER 1",
-                if (current.pendingOff) {
-                    "CANCELLED Pending ${type.label} OFF | Active stays: ON | At: $savedSast"
-                } else {
-                    "ACTIVATED ${type.label} | Old: OFF | New: ON (immediate) | Saved: $savedSast | Activated: $savedSast"
+                when {
+                    current.pendingOff -> "CANCELLED Pending ${type.label} | Active stays: Blocked | At: $savedSast"
+                    current.isAllowedWindowOpen -> "RE-BLOCKED ${type.label} | Window closed manually | At: $savedSast"
+                    else -> "ACTIVATED ${type.label} | Active: Blocked (immediate) | Saved: $savedSast"
                 },
                 trustedMs
             )
             evaluateLocked(null, null, null)
-            return@withLock true to "${type.label} is ON immediately."
+            return@withLock true to "${type.label} is now Blocked immediately."
         }
 
-        if (!current.active && type != BypassRequestType.TIME_CHANGE) {
-            return@withLock true to "${type.label} is already OFF."
+        if (!current.active && current.windowExpiresAtEpochMs > trustedMs && type != BypassRequestType.TIME_CHANGE) {
+            val remSec = computeRemainingSec(
+                current.windowExpiresAtEpochMs,
+                current.windowExpiresElapsedMs,
+                current.windowExpiresBootCount,
+                trustedMs,
+                nowElapsed,
+                bootCount
+            )
+            return@withLock true to "Allowed window already open (${SessionClock.formatCountdown(remSec)} left)."
         }
 
         val appliesAtEpochMs = trustedMs + TIER1_DELAY_MS
@@ -523,16 +612,17 @@ class ProtectorRepository(private val context: Context) {
             bootCount = bootCount,
             appliesLabelSast = appliesLabel
         )
+        guardControlsCached = guards.toMap()
         dataStore.saveGuardControls(guards)
-        val oldLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "ON"
-        val newLbl = if (type == BypassRequestType.TIME_CHANGE) "CLEARED" else "OFF"
+        val oldLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "Blocked"
+        val newLbl = if (type == BypassRequestType.TIME_CHANGE) "CLEARED" else "Allowed (30-min window)"
         logEvent(
             "TIER 1",
-            "${if (restarted) "PENDING RESTARTED" else "PENDING SAVED"} ${type.label} | Old: $oldLbl | New: $newLbl | Saved: $savedSast | Applies: $appliesLabel",
+            "${if (restarted) "PENDING RESTARTED" else "PENDING REQUESTED"} ${type.label} | Active: $oldLbl | Pending: $newLbl | Saved: $savedSast | Applies: $appliesLabel",
             trustedMs
         )
         evaluateLocked(null, null, null)
-        return@withLock true to "Pending: $newLbl | Applies automatically: $appliesLabel"
+        return@withLock true to "Pending: $newLbl | Applies: $appliesLabel"
     }
 
     suspend fun cancelPendingGuardProtection(type: BypassRequestType) = mutex.withLock {
@@ -546,8 +636,9 @@ class ProtectorRepository(private val context: Context) {
         val cancelledSast = SessionClock.formatDateTimeSast(trustedMs)
         val oldLabel = current.appliesLabelSast
         guards[type] = GuardControlState(type = type, active = current.active)
+        guardControlsCached = guards.toMap()
         dataStore.saveGuardControls(guards)
-        val activeLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "ON"
+        val activeLbl = if (type == BypassRequestType.TIME_CHANGE) "LOCKED" else "Blocked"
         logEvent(
             "TIER 1",
             "CANCELLED Pending ${type.label} | Active stays: $activeLbl | Cancelled was: $oldLabel | At: $cancelledSast",
@@ -565,6 +656,7 @@ class ProtectorRepository(private val context: Context) {
         dataStore.setTestingBypass(enabled)
         if (enabled) {
             blockedSettingsReason = null
+            currentOverlayType = OverlayType.NONE
             AlertNotifier.clearAccessibilityOffNotification(context)
             mainHandler.post {
                 overlayController.removeOverlay()
@@ -647,10 +739,20 @@ class ProtectorRepository(private val context: Context) {
                     tamperReason = ""
                 )
             } else {
-                guards[type] = GuardControlState(type = type, active = false)
+                val windowEndMs = trustedMs + TIER1_ALLOW_WINDOW_MS
+                val windowEndElapsed = nowElapsed + TIER1_ALLOW_WINDOW_MS
+                guards[type] = GuardControlState(
+                    type = type,
+                    active = false,
+                    windowExpiresAtEpochMs = windowEndMs,
+                    windowExpiresElapsedMs = windowEndElapsed,
+                    windowExpiresBootCount = bootCount,
+                    windowExpiresLabelSast = SessionClock.formatDateTimeSast(windowEndMs)
+                )
             }
         }
         if (guardsChanged) {
+            guardControlsCached = guards.toMap()
             dataStore.saveGuardControls(guards)
         }
 
@@ -764,8 +866,8 @@ class ProtectorRepository(private val context: Context) {
         )
         val rawGuards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson)
         val guardsWithRemaining = rawGuards.mapValues { (_, g) ->
-            if (g.pendingOff) {
-                g.copy(
+            when {
+                g.pendingOff -> g.copy(
                     remainingSeconds = computeRemainingSec(
                         g.appliesAtEpochMs,
                         g.appliesElapsedMs,
@@ -775,8 +877,21 @@ class ProtectorRepository(private val context: Context) {
                         bootCount
                     )
                 )
-            } else g
+                !g.active && g.windowExpiresAtEpochMs > 0L -> g.copy(
+                    windowRemainingSeconds = computeRemainingSec(
+                        g.windowExpiresAtEpochMs,
+                        g.windowExpiresElapsedMs,
+                        g.windowExpiresBootCount,
+                        trustedMs,
+                        nowElapsed,
+                        bootCount
+                    )
+                )
+                else -> g
+            }
         }
+        protectionStartedCached = anchor.protectionStarted
+        guardControlsCached = guardsWithRemaining
 
         val perms = PermissionChecker.checkAll(context)
         val effectiveAccessibility = accessibilityOverride ?: perms.accessibilityEnabled
@@ -862,15 +977,15 @@ class ProtectorRepository(private val context: Context) {
 
             anchor.protectionStarted && shouldBlockSettingsPage && matchingGuardControl != null -> {
                 val msg = if (matchingGuardControl.pendingOff && matchingGuardControl.remainingSeconds > 0L) {
-                    "Auto-applies in: ${SessionClock.formatCountdown(matchingGuardControl.remainingSeconds)} (${matchingGuardControl.appliesLabelSast})"
+                    "Active: Blocked | Pending: Allowed in ${SessionClock.formatCountdown(matchingGuardControl.remainingSeconds)} (${matchingGuardControl.appliesLabelSast})"
                 } else {
-                    "Protection is ON. Save OFF inside Guard to start a 24h auto-apply countdown."
+                    "Blocked! To deactivate, force stop, clear data, or uninstall, open Guard -> Allow Deactivate / Uninstall (+24h)."
                 }
                 OverlayDecision(
                     type = OverlayType.SETTINGS_PROTECT_BLOCK,
                     title = "The Protector 🔥 — Blocked",
                     message = msg,
-                    secondaryText = "Protected page: $settingsBlockReasonNow",
+                    secondaryText = "Blocked screen: $settingsBlockReasonNow",
                     countdownRemainingSeconds = if (matchingGuardControl.pendingOff) matchingGuardControl.remainingSeconds else 0L
                 )
             }
@@ -890,6 +1005,7 @@ class ProtectorRepository(private val context: Context) {
             else -> OverlayDecision(type = OverlayType.NONE)
         }
 
+        currentOverlayType = overlayToShow.type
         mainHandler.post {
             overlayController.update(overlayToShow)
         }
@@ -971,21 +1087,33 @@ class ProtectorRepository(private val context: Context) {
         reason: String,
         guards: Map<BypassRequestType, GuardControlState>
     ): GuardControlState? {
-        val lower = reason.lowercase()
-        val candidates = when {
-            lower.contains("accessibility") -> listOf(BypassRequestType.DISABLE_ACCESSIBILITY)
-            lower.contains("device admin") || lower.contains("uninstall") ->
-                if (lower.contains("app info")) {
-                    listOf(BypassRequestType.FORCE_STOP, BypassRequestType.CLEAR_DATA, BypassRequestType.UNINSTALL)
-                } else {
-                    listOf(BypassRequestType.UNINSTALL)
-                }
-            lower.contains("force stop") || lower.contains("clear data") || lower.contains("clear storage") || lower.contains("app info") ->
-                listOf(BypassRequestType.FORCE_STOP, BypassRequestType.CLEAR_DATA)
-            else -> listOf(BypassRequestType.UNINSTALL)
+        // Unified Tier 1 "Allow Deactivate / Uninstall" 30-min window allows ALL 4 protected screens
+        val masterAllow = guards[BypassRequestType.UNINSTALL]
+        if (masterAllow != null && !masterAllow.active && masterAllow.windowExpiresAtEpochMs > 0L) {
+            return null
         }
-        val activeOnes = candidates.mapNotNull { guards[it]?.takeIf { c -> c.active } }
-        return activeOnes.firstOrNull()
+
+        val lower = reason.lowercase()
+        val specificKey = when {
+            lower.contains("accessibility") -> BypassRequestType.DISABLE_ACCESSIBILITY
+            lower.contains("device admin") || lower.contains("uninstall") -> BypassRequestType.UNINSTALL
+            lower.contains("clear data") || lower.contains("clear storage") -> BypassRequestType.CLEAR_DATA
+            lower.contains("force stop") || lower.contains("app info") -> BypassRequestType.FORCE_STOP
+            else -> BypassRequestType.UNINSTALL
+        }
+        val specificCtrl = guards[specificKey]
+        if (specificCtrl != null && !specificCtrl.active && specificCtrl.windowExpiresAtEpochMs > 0L) {
+            return null
+        }
+        if (lower.contains("app info")) {
+            val forceCtrl = guards[BypassRequestType.FORCE_STOP]
+            val clearCtrl = guards[BypassRequestType.CLEAR_DATA]
+            val forceAllowed = forceCtrl != null && !forceCtrl.active && forceCtrl.windowExpiresAtEpochMs > 0L
+            val clearAllowed = clearCtrl != null && !clearCtrl.active && clearCtrl.windowExpiresAtEpochMs > 0L
+            if (forceAllowed && clearAllowed) return null
+            return (forceCtrl?.takeIf { it.active } ?: clearCtrl?.takeIf { it.active } ?: masterAllow?.takeIf { it.active })
+        }
+        return specificCtrl?.takeIf { it.active } ?: masterAllow?.takeIf { it.active }
     }
 
     private suspend fun promoteDueChangesLocked(
@@ -1029,11 +1157,34 @@ class ProtectorRepository(private val context: Context) {
             }
         }
 
-        // 2. Auto-apply Tier 1 Guard Protections EXACTLY 24h after Save (no return/confirm required)
+        // 2. Auto-apply Tier 1 Guard Protections (24h -> 30-min allowed window; auto-reblocks on expiry)
         val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson).toMutableMap()
         var guardsChanged = false
         for (type in GUARD_CONTROL_TYPES) {
             val g = guards[type] ?: continue
+
+            // 2a. Auto-expire open 30-min allowed window back to Blocked
+            if (!g.active && g.windowExpiresAtEpochMs > 0L && type != BypassRequestType.TIME_CHANGE) {
+                val winRemSec = computeRemainingSec(
+                    g.windowExpiresAtEpochMs,
+                    g.windowExpiresElapsedMs,
+                    g.windowExpiresBootCount,
+                    trustedMs,
+                    nowElapsed,
+                    bootCount
+                )
+                if (winRemSec <= 0L) {
+                    guards[type] = GuardControlState(type = type, active = true)
+                    guardsChanged = true
+                    logEvent(
+                        "TIER 1",
+                        "WINDOW EXPIRED ${type.label} | Blocking resumed automatically | Closed: ${g.windowExpiresLabelSast} | At: $activatedSast",
+                        trustedMs
+                    )
+                    continue
+                }
+            }
+
             if (!g.pendingOff) continue
             val remSec = computeRemainingSec(
                 g.appliesAtEpochMs,
@@ -1063,16 +1214,27 @@ class ProtectorRepository(private val context: Context) {
                         trustedMs
                     )
                 } else {
-                    guards[type] = GuardControlState(type = type, active = false)
+                    val windowEndMs = trustedMs + TIER1_ALLOW_WINDOW_MS
+                    val windowEndElapsed = nowElapsed + TIER1_ALLOW_WINDOW_MS
+                    val windowEndLabel = SessionClock.formatDateTimeSast(windowEndMs)
+                    guards[type] = GuardControlState(
+                        type = type,
+                        active = false,
+                        windowExpiresAtEpochMs = windowEndMs,
+                        windowExpiresElapsedMs = windowEndElapsed,
+                        windowExpiresBootCount = bootCount,
+                        windowExpiresLabelSast = windowEndLabel
+                    )
                     logEvent(
                         "TIER 1",
-                        "ACTIVATED ${type.label} | Old: ON | New: OFF | Saved: ${g.savedAtSast} | Scheduled: ${g.appliesLabelSast} | Activated: $activatedSast",
+                        "WINDOW OPENED (30m) ${type.label} | Active: Allowed until $windowEndLabel | Saved: ${g.savedAtSast} | Activated: $activatedSast",
                         trustedMs
                     )
                 }
             }
         }
         if (guardsChanged) {
+            guardControlsCached = guards.toMap()
             dataStore.saveGuardControls(guards)
         }
 

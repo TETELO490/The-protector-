@@ -60,7 +60,8 @@ private class LockOverlayFrameLayout(
  */
 class OverlayController(
     private val context: Context,
-    private val onModeChosen: (AccountMode) -> Unit
+    private val onModeChosen: (AccountMode) -> Unit,
+    private val onUserDismissedOverlay: () -> Unit = {}
 ) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -174,7 +175,10 @@ class OverlayController(
                 )
             }
         }
-        mainHandler.postDelayed({ removeOverlay() }, 250L)
+        mainHandler.postDelayed({
+            removeOverlay()
+            onUserDismissedOverlay()
+        }, 250L)
     }
 
     private fun fullScreenParams(): WindowManager.LayoutParams {
@@ -336,7 +340,10 @@ class OverlayController(
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 }
             )
-            mainHandler.postDelayed({ removeOverlay() }, 250L)
+            mainHandler.postDelayed({
+                removeOverlay()
+                onUserDismissedOverlay()
+            }, 250L)
         }
 
         content.addView(badge)

@@ -22,6 +22,7 @@ import {
 
 const STORAGE_KEY = 'the_protector_web_preview_v3';
 const TIER1_DELAY_MS = 24 * 60 * 60 * 1000; // Exact 24h after Save
+const TIER1_ALLOW_WINDOW_MS = 30 * 60 * 1000; // 30-min limited window after 24h
 const CLOCK_DRIFT_THRESHOLD_MS = 120_000; // 2 minutes
 
 function defaultGuardControls(): Record<GuardControlKey, GuardControlState> {
@@ -367,6 +368,32 @@ export function useProtectorStore() {
 
         for (const key of GUARD_CONTROL_KEYS) {
           const ctrl = next.guardControls[key];
+          if (
+            !ctrl.active &&
+            key !== 'TIME_CHANGE' &&
+            (ctrl.windowExpiresAtEpochMs ?? 0) > 0 &&
+            monoNow >= (ctrl.windowExpiresAtEpochMs ?? 0)
+          ) {
+            if (!guardsChanged) {
+              updatedGuards = { ...next.guardControls };
+              guardsChanged = true;
+            }
+            updatedGuards[key] = {
+              ...ctrl,
+              active: true,
+              pendingOff: false,
+              windowExpiresAtEpochMs: 0,
+              windowExpiresLabelSast: '',
+            };
+            nextEvents = appendLog(
+              nextEvents,
+              'TIER 1',
+              `WINDOW EXPIRED ${BYPASS_REQUEST_META[key].label} | Blocking resumed automatically | Closed: ${ctrl.windowExpiresLabelSast ?? ''} | At: ${formatDateTimeSast(monoNow)}`,
+              monoNow,
+              next.testingBypassEnabled
+            );
+            continue;
+          }
           if (ctrl.pendingOff && ctrl.appliesAtEpochMs > 0 && monoNow >= ctrl.appliesAtEpochMs) {
             if (!guardsChanged) {
               updatedGuards = { ...next.guardControls };
@@ -392,6 +419,8 @@ export function useProtectorStore() {
                 next.testingBypassEnabled
               );
             } else {
+              const winEnd = monoNow + TIER1_ALLOW_WINDOW_MS;
+              const winLabel = formatDateTimeSast(winEnd);
               updatedGuards[key] = {
                 ...ctrl,
                 active: false,
@@ -400,11 +429,13 @@ export function useProtectorStore() {
                 savedAtSast: '',
                 appliesAtEpochMs: 0,
                 appliesLabelSast: '',
+                windowExpiresAtEpochMs: winEnd,
+                windowExpiresLabelSast: winLabel,
               };
               nextEvents = appendLog(
                 nextEvents,
                 'TIER 1',
-                `ACTIVATED ${BYPASS_REQUEST_META[key].label} | Old: ON | New: OFF | Saved: ${ctrl.savedAtSast} | Scheduled: ${ctrl.appliesLabelSast} | Activated: ${formatDateTimeSast(monoNow)}`,
+                `WINDOW OPENED (30m) ${BYPASS_REQUEST_META[key].label} | Active: Allowed until ${winLabel} | Saved: ${ctrl.savedAtSast} | Activated: ${formatDateTimeSast(monoNow)}`,
                 monoNow,
                 next.testingBypassEnabled
               );
@@ -845,20 +876,22 @@ export function useProtectorStore() {
                 savedAtSast: '',
                 appliesAtEpochMs: 0,
                 appliesLabelSast: '',
+                windowExpiresAtEpochMs: 0,
+                windowExpiresLabelSast: '',
               },
             },
             events: appendLog(
               prev.events,
               'TIER 1',
               ctrl.pendingOff
-                ? `CANCELLED Pending ${label} OFF | Active stays: ON | At: ${savedSast}`
-                : `ACTIVATED ${label} | Old: OFF | New: ON (immediate) | Saved: ${savedSast} | Activated: ${savedSast}`,
+                ? `CANCELLED Pending ${label} | Active stays: Blocked | At: ${savedSast}`
+                : `RE-BLOCKED ${label} | Active: Blocked (immediate) | At: ${savedSast}`,
               current,
               prev.testingBypassEnabled
             ),
           };
         });
-        return { ok: true, message: `${label} is ON immediately.` };
+        return { ok: true, message: `${label} is now Blocked immediately.` };
       }
 
       const appliesAt = current + TIER1_DELAY_MS;
@@ -987,6 +1020,7 @@ export function useProtectorStore() {
             nextTamper = false;
             nextTamperReason = '';
           } else {
+            const winEnd = getMonotonicNow() + TIER1_ALLOW_WINDOW_MS;
             nextGuards[key] = {
               ...ctrl,
               active: false,
@@ -995,6 +1029,8 @@ export function useProtectorStore() {
               savedAtSast: '',
               appliesAtEpochMs: 0,
               appliesLabelSast: '',
+              windowExpiresAtEpochMs: winEnd,
+              windowExpiresLabelSast: formatDateTimeSast(winEnd),
             };
           }
         }

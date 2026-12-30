@@ -32,20 +32,20 @@ export const BYPASS_REQUEST_META: Record<
   { label: string; description: string }
 > = {
   UNINSTALL: {
-    label: 'Uninstall Protection',
-    description: 'Blocks uninstall confirmation & Device Admin deactivation pages.',
+    label: 'Allow Deactivate / Uninstall',
+    description: 'Blocks Device Admin deactivation, App Info, Uninstall dialog & Accessibility disable. Opens a 30-min window 24h after Save.',
   },
   DISABLE_ACCESSIBILITY: {
     label: 'Accessibility Disable Protection',
-    description: 'Blocks turning off The Protector Accessibility Service in Settings.',
+    description: 'Blocks turning off Protector Accessibility Service in Settings. Opens a 30-min window 24h after Save.',
   },
   FORCE_STOP: {
     label: 'Force Stop Protection',
-    description: 'Blocks Android App Info Force Stop page for The Protector.',
+    description: 'Blocks Android App Info Force Stop / Disable for The Protector. Opens a 30-min window 24h after Save.',
   },
   CLEAR_DATA: {
     label: 'Clear Data / Storage Protection',
-    description: 'Blocks Android App Info Clear Storage / Clear Data page.',
+    description: 'Blocks Android App Info Clear Storage / Clear Data for The Protector. Opens a 30-min window 24h after Save.',
   },
   SESSION_TIMES: {
     label: 'Session Times',
@@ -122,6 +122,8 @@ export interface GuardControlState {
   savedAtSast: string;
   appliesAtEpochMs: number;
   appliesLabelSast: string;
+  windowExpiresAtEpochMs?: number;
+  windowExpiresLabelSast?: string;
 }
 
 export interface PermissionChecklist {
