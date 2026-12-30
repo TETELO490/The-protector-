@@ -37,12 +37,16 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +62,7 @@ import androidx.lifecycle.lifecycleScope
 import com.theprotector.mt5.edition.EditionEntryScreen
 import com.theprotector.mt5.license.SubscriptionState
 import com.theprotector.mt5.service.ProtectorForegroundService
+import com.theprotector.mt5.ui.screens.AppLockScreen
 import com.theprotector.mt5.ui.screens.FomoScreen
 import com.theprotector.mt5.ui.screens.HomeScreen
 import com.theprotector.mt5.ui.screens.LiveMonitorScreen
@@ -139,6 +144,33 @@ fun ProtectorRootUi(
 
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var showChecklistOverlay by remember { mutableStateOf(false) }
+    var appUnlockedThisForeground by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                appUnlockedThisForeground = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val appLockActive = state.appLock.enabled && (state.appLock.hasPin || state.appLock.hasPattern)
+    if (appLockActive && !appUnlockedThisForeground) {
+        AppLockScreen(
+            appLock = state.appLock,
+            title = "Unlock The Protector",
+            onVerifyPin = { pin -> app.repository.verifyAppLockPinSync(pin) },
+            onVerifyPattern = { dots -> app.repository.verifyAppLockPatternSync(dots) },
+            getLockoutRemainingSec = { app.repository.getAppLockLockoutRemainingSec() },
+            onUnlocked = { appUnlockedThisForeground = true }
+        )
+        return
+    }
 
     val mustShowSetup = showChecklistOverlay || (!state.testingBypassEnabled && (!state.protectionStarted || !state.permissions.requiredReady))
 
@@ -367,7 +399,42 @@ fun ProtectorRootUi(
                                 scope.launch {
                                     app.repository.cancelPendingSessionTimes()
                                 }
-                            }
+                            },
+                            onSetAppLockPin = { pin, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setAppLockPin(pin)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onSetAppLockPattern = { dots, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setAppLockPattern(dots)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onSetAppLockMethod = { method, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setAppLockMethod(method)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onSetAppLockEnabled = { enabled, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setAppLockEnabled(enabled)
+                                    if (ok && enabled) {
+                                        appUnlockedThisForeground = true
+                                    }
+                                    cb(ok, msg)
+                                }
+                            },
+                            onSetAppLockMt5Enabled = { enabled, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setAppLockMt5Enabled(enabled)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onVerifyCurrentPin = { pin -> app.repository.verifyAppLockPinSync(pin) },
+                            onVerifyCurrentPattern = { dots -> app.repository.verifyAppLockPatternSync(dots) }
                         )
                         AppTab.PROTECTION -> ProtectionScreen(
                             state = state,

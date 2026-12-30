@@ -40,7 +40,14 @@ data class AnchorData(
     val pendingTier2Json: String = "",
     val pendingSessionTimesJson: String = "",
     val guardControlsJson: String = "",
-    val testingBypassEnabled: Boolean = false
+    val testingBypassEnabled: Boolean = false,
+    val appLockEnabled: Boolean = false,
+    val appLockMt5Enabled: Boolean = true,
+    val appLockMethod: String = "BOTH",
+    val appLockPinHash: String = "",
+    val appLockPatternHash: String = "",
+    val appLockFailedAttempts: Int = 0,
+    val appLockLockoutUntilMs: Long = 0L
 )
 
 class ProtectorDataStore(private val context: Context) {
@@ -69,6 +76,13 @@ class ProtectorDataStore(private val context: Context) {
         val PENDING_SESSION_TIMES_JSON = stringPreferencesKey("tier1_session_times_json")
         val GUARD_CONTROLS_JSON = stringPreferencesKey("tier1_guards_json")
         val TESTING_BYPASS = booleanPreferencesKey("testing_bypass_enabled")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_MT5_ENABLED = booleanPreferencesKey("app_lock_mt5_enabled")
+        val APP_LOCK_METHOD = stringPreferencesKey("app_lock_method")
+        val APP_LOCK_PIN_HASH = stringPreferencesKey("app_lock_pin_hash")
+        val APP_LOCK_PATTERN_HASH = stringPreferencesKey("app_lock_pattern_hash")
+        val APP_LOCK_FAILED_ATTEMPTS = intPreferencesKey("app_lock_failed_attempts")
+        val APP_LOCK_LOCKOUT_UNTIL_MS = longPreferencesKey("app_lock_lockout_until_ms")
     }
 
     val anchorFlow: Flow<AnchorData> = context.protectorPrefs.data.map { p ->
@@ -92,7 +106,14 @@ class ProtectorDataStore(private val context: Context) {
             pendingTier2Json = p[Keys.PENDING_TIER2_JSON] ?: "",
             pendingSessionTimesJson = p[Keys.PENDING_SESSION_TIMES_JSON] ?: "",
             guardControlsJson = p[Keys.GUARD_CONTROLS_JSON] ?: "",
-            testingBypassEnabled = p[Keys.TESTING_BYPASS] ?: false
+            testingBypassEnabled = p[Keys.TESTING_BYPASS] ?: false,
+            appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
+            appLockMt5Enabled = p[Keys.APP_LOCK_MT5_ENABLED] ?: true,
+            appLockMethod = p[Keys.APP_LOCK_METHOD] ?: "BOTH",
+            appLockPinHash = p[Keys.APP_LOCK_PIN_HASH] ?: "",
+            appLockPatternHash = p[Keys.APP_LOCK_PATTERN_HASH] ?: "",
+            appLockFailedAttempts = p[Keys.APP_LOCK_FAILED_ATTEMPTS] ?: 0,
+            appLockLockoutUntilMs = p[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] ?: 0L
         )
     }
 
@@ -133,6 +154,43 @@ class ProtectorDataStore(private val context: Context) {
     suspend fun setTestingBypass(enabled: Boolean) {
         context.protectorPrefs.edit { p ->
             p[Keys.TESTING_BYPASS] = enabled
+        }
+    }
+
+    suspend fun setAppLockEnabled(enabled: Boolean) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setAppLockMt5Enabled(enabled: Boolean) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_MT5_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setAppLockMethod(method: String) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_METHOD] = method
+        }
+    }
+
+    suspend fun setAppLockPinHash(hash: String) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_PIN_HASH] = hash
+        }
+    }
+
+    suspend fun setAppLockPatternHash(hash: String) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_PATTERN_HASH] = hash
+        }
+    }
+
+    suspend fun setAppLockLockout(failedAttempts: Int, lockoutUntilMs: Long) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.APP_LOCK_FAILED_ATTEMPTS] = failedAttempts
+            p[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] = lockoutUntilMs
         }
     }
 
@@ -252,8 +310,8 @@ class ProtectorDataStore(private val context: Context) {
                 PendingSessionTimesState(
                     londonStart = obj.optString("londonStart", "08:50"),
                     londonEnd = obj.optString("londonEnd", "11:00"),
-                    newYorkStart = obj.optString("newYorkStart", "14:50"),
-                    newYorkEnd = obj.optString("newYorkEnd", "16:30"),
+                    newYorkStart = obj.optString("newYorkStart", "14:30"),
+                    newYorkEnd = obj.optString("newYorkEnd", "17:00"),
                     savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
                     savedAtSast = obj.optString("savedAtSast", ""),
                     appliesAtEpochMs = obj.optLong("appliesAtEpochMs", 0L),

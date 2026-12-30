@@ -7,6 +7,7 @@ import com.theprotector.mt5.data.model.OverlayDecision
 import com.theprotector.mt5.data.model.OverlayType
 import com.theprotector.mt5.data.model.RulesConfig
 import com.theprotector.mt5.data.model.SessionType
+import java.util.Locale
 import kotlin.math.abs
 
 data class EngineResult(
@@ -20,6 +21,7 @@ object DisciplineEngine {
 
     private const val NEAR_ZERO_BALANCE_USD = 1.0
     private const val MIN_DEPOSIT_JUMP_USD = 5.0
+    private const val MAX_LIVE_DEPOSITS_PER_SESSION = 1
 
     fun defaultSessionState(sessionEval: SessionEvaluation): SessionStateEntity {
         return SessionStateEntity(
@@ -173,24 +175,29 @@ object DisciplineEngine {
                 state = state.copy(hadOpenTradeSession = true)
             }
 
-            // Detect LIVE ACCOUNT deposit & blown rules (only when Trade tab explicitly confirms)
+            // Detect LIVE ACCOUNT deposit & blown rules (strictly 1 deposit per session).
+            // Only runs when Trade tab explicitly confirms real MT5 balance/positions.
+            val tradeCountDecreased = currentPositionsCount < state.lastKnownOpenPositions
             if (mode == AccountMode.LIVE_ACCOUNT && !state.isSessionLocked) {
-                if (currentPositionsCount == 0 && currentBalance != null) {
-                    val isDepositDetected = when {
+                if (currentBalance != null) {
+                    val isSecondDepositDetected = when {
                         state.depositsUsedSession == 0 && currentBalance > NEAR_ZERO_BALANCE_USD -> {
                             state = state.copy(depositsUsedSession = 1)
-                            logs.add("LIVE" to "First deposit detected: $${String.format("%.2f", currentBalance)}")
+                            logs.add(
+                                "LIVE" to "First deposit detected: $${String.format(Locale.US, "%.2f", currentBalance)} (1/$MAX_LIVE_DEPOSITS_PER_SESSION allowed this session)"
+                            )
                             false
                         }
-                        state.depositsUsedSession >= rules.liveDepositsPerSession && prevBalance != null &&
-                            ((prevBalance <= NEAR_ZERO_BALANCE_USD && currentBalance > NEAR_ZERO_BALANCE_USD) ||
-                                (currentBalance - prevBalance >= MIN_DEPOSIT_JUMP_USD)) -> {
+                        state.depositsUsedSession >= MAX_LIVE_DEPOSITS_PER_SESSION && prevBalance != null && (
+                            (prevBalance <= NEAR_ZERO_BALANCE_USD && currentBalance > NEAR_ZERO_BALANCE_USD) ||
+                                (!tradeCountDecreased && (currentBalance - prevBalance >= MIN_DEPOSIT_JUMP_USD))
+                            ) -> {
                             true
                         }
                         else -> false
                     }
 
-                    if (isDepositDetected) {
+                    if (isSecondDepositDetected) {
                         val (untilMs, untilLabel) = SessionClock.nextSessionFromSpecific(
                             sessionEval.currentEpochMs,
                             sessionEval.sessionType,
@@ -201,37 +208,39 @@ object DisciplineEngine {
                             isSessionLocked = true,
                             lockedUntilEpochMs = untilMs,
                             lockedUntilLabel = untilLabel,
-                            lockReason = "Live Account: 2nd deposit detected in same session",
+                            lockReason = "Live Account: Only 1 deposit per session allowed — 2nd deposit detected",
                             isMonitorLockActive = false,
                             countdownActive = false
                         )
                         logs.add("LOCK" to "Live Account 2nd deposit -> Locked until $untilLabel")
                     }
 
-                    // Detect blown account after a trade was active
-                    val blown = state.hadOpenTradeSession &&
-                        currentBalance <= NEAR_ZERO_BALANCE_USD &&
-                        (prevBalance == null || prevBalance > NEAR_ZERO_BALANCE_USD || !state.isSessionLocked)
+                    // Detect blown account after a trade was active (only when flat with 0 open positions)
+                    if (currentPositionsCount == 0 && !state.isSessionLocked) {
+                        val blown = state.hadOpenTradeSession &&
+                            currentBalance <= NEAR_ZERO_BALANCE_USD &&
+                            (prevBalance == null || prevBalance > NEAR_ZERO_BALANCE_USD || !state.isSessionLocked)
 
-                    if (blown && !state.isSessionLocked) {
-                        val (untilMs, untilLabel) = SessionClock.nextSessionFromSpecific(
-                            sessionEval.currentEpochMs,
-                            sessionEval.sessionType,
-                            rules
-                        )
-                        state = state.copy(
-                            isSessionLocked = true,
-                            lockedUntilEpochMs = untilMs,
-                            lockedUntilLabel = untilLabel,
-                            lockReason = if (sessionEval.sessionType == SessionType.LONDON) {
-                                "Live Account blown in London - No 2nd deposit until New York"
-                            } else {
-                                "Live Account blown in New York - Locked until tomorrow ${rules.londonStart}"
-                            },
-                            isMonitorLockActive = false,
-                            countdownActive = false
-                        )
-                        logs.add("LOCK" to "Live Account blown ($${String.format("%.2f", currentBalance)}) -> Locked until $untilLabel")
+                        if (blown) {
+                            val (untilMs, untilLabel) = SessionClock.nextSessionFromSpecific(
+                                sessionEval.currentEpochMs,
+                                sessionEval.sessionType,
+                                rules
+                            )
+                            state = state.copy(
+                                isSessionLocked = true,
+                                lockedUntilEpochMs = untilMs,
+                                lockedUntilLabel = untilLabel,
+                                lockReason = if (sessionEval.sessionType == SessionType.LONDON) {
+                                    "Live Account blown in London - No 2nd deposit until New York"
+                                } else {
+                                    "Live Account blown in New York - Locked until tomorrow ${rules.londonStart}"
+                                },
+                                isMonitorLockActive = false,
+                                countdownActive = false
+                            )
+                            logs.add("LOCK" to "Live Account blown ($${String.format(Locale.US, "%.2f", currentBalance)}) -> Locked until $untilLabel")
+                        }
                     }
                 }
             }

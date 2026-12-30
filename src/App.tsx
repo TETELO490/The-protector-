@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   Crosshair,
@@ -14,6 +14,7 @@ import { Mt5LiveView } from './components/Mt5LiveView';
 import { FomoView } from './components/FomoView';
 import { SettingsView } from './components/SettingsView';
 import { GuardView } from './components/GuardView';
+import { AppLockOverlay } from './components/AppLockOverlay';
 
 const NAV_ITEMS: { id: AppView; label: string; icon: typeof Home }[] = [
   { id: 'home', label: 'Home', icon: Home },
@@ -26,11 +27,37 @@ const NAV_ITEMS: { id: AppView; label: string; icon: typeof Home }[] = [
 export default function App() {
   const store = useProtectorStore();
   const [view, setView] = useState<AppView>('home');
+  const [appUnlocked, setAppUnlocked] = useState(false);
+
+  useEffect(() => {
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        setAppUnlocked(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => document.removeEventListener('visibilitychange', onVisChange);
+  }, []);
+
+  const appLockActive =
+    store.state.appLock.enabled &&
+    (Boolean(store.state.appLock.pinHash) || Boolean(store.state.appLock.patternHash));
 
   const navigate = (next: AppView) => {
     setView(next);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
+
+  if (appLockActive && !appUnlocked) {
+    return (
+      <AppLockOverlay
+        appLock={store.state.appLock}
+        onVerifyPin={store.verifyAppLockPin}
+        onVerifyPattern={store.verifyAppLockPattern}
+        onUnlocked={() => setAppUnlocked(true)}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-black text-[#F1F5F9] flex flex-col relative isolate">
@@ -153,6 +180,17 @@ export default function App() {
             onCancelPendingTier2Setting={store.cancelPendingTier2Setting}
             onSaveSessionTimes={store.saveSessionTimes}
             onCancelPendingSessionTimes={store.cancelPendingSessionTimes}
+            onSetAppLockPin={store.setAppLockPin}
+            onSetAppLockPattern={store.setAppLockPattern}
+            onSetAppLockMethod={store.setAppLockMethod}
+            onSetAppLockEnabled={(enabled) => {
+              const res = store.setAppLockEnabled(enabled);
+              if (res.ok && enabled) setAppUnlocked(true);
+              return res;
+            }}
+            onSetAppLockMt5Enabled={store.setAppLockMt5Enabled}
+            onVerifyAppLockPin={store.verifyAppLockPin}
+            onVerifyAppLockPattern={store.verifyAppLockPattern}
           />
         )}
 

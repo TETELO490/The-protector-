@@ -29,8 +29,26 @@ enum class OverlayType {
     COUNTDOWN_BANNER,
     MONITOR_LOCK_BANNER,
     MONITOR_NEW_ORDER_BLOCK,
-    PROP_SECOND_SETUP_BLOCK
+    PROP_SECOND_SETUP_BLOCK,
+    APP_LOCK_MT5
 }
+
+enum class AppLockMethod(val label: String) {
+    BOTH("PIN + Pattern (Both)"),
+    EITHER("PIN or Pattern"),
+    PIN_ONLY("PIN Only"),
+    PATTERN_ONLY("Pattern Only")
+}
+
+data class AppLockState(
+    val enabled: Boolean = false,
+    val lockMt5Enabled: Boolean = true,
+    val method: AppLockMethod = AppLockMethod.BOTH,
+    val hasPin: Boolean = false,
+    val hasPattern: Boolean = false,
+    val failedAttempts: Int = 0,
+    val lockoutUntilEpochMs: Long = 0L
+)
 
 enum class BypassRequestType(val label: String, val description: String) {
     UNINSTALL("Allow Deactivate / Uninstall", "Blocks Device Admin deactivation, App Info, Uninstall dialog & Accessibility disable. Opens a 30-min window 24h after Save."),
@@ -148,8 +166,8 @@ data class RulesConfig(
     val countdownMinutes: Int = 2,
     val londonStart: String = "08:50",
     val londonEnd: String = "11:00",
-    val newYorkStart: String = "14:50",
-    val newYorkEnd: String = "16:30",
+    val newYorkStart: String = "14:30",
+    val newYorkEnd: String = "17:00",
     val setupsPerSession: Int = 1,
     val liveDepositsPerSession: Int = 1,
     val ratioFirstPct: Int = 40,
@@ -235,6 +253,7 @@ data class ProtectorUiState(
     val timeIntegrity: TimeIntegrityState = TimeIntegrityState(),
     val protectionStarted: Boolean = false,
     val testingBypassEnabled: Boolean = false,
+    val appLock: AppLockState = AppLockState(),
     val lastReadError: String = UNKNOWN_MT5_TEXT,
     val lastTrustedEpochMs: Long = 0L
 )

@@ -2,7 +2,9 @@ package com.theprotector.mt5.overlay
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,20 +14,25 @@ import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.theprotector.mt5.MainActivity
 import com.theprotector.mt5.R
 import com.theprotector.mt5.accessibility.ProtectorAccessibilityService
 import com.theprotector.mt5.data.model.AccountMode
+import com.theprotector.mt5.data.model.AppLockMethod
 import com.theprotector.mt5.data.model.OverlayDecision
 import com.theprotector.mt5.data.model.OverlayType
 import com.theprotector.mt5.domain.SessionClock
+import com.theprotector.mt5.security.AppLockCrypto
+import kotlin.math.hypot
 
 /**
  * Custom FrameLayout that intercepts hardware and gesture Back presses on lock overlays
@@ -39,6 +46,11 @@ private class LockOverlayFrameLayout(
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        isClickable = true
+    }
+
+    override fun onTouchEvent(event: android.view.MotionEvent?): Boolean {
+        return true
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -52,6 +64,13 @@ private class LockOverlayFrameLayout(
     }
 }
 
+data class AppLockOverlayConfig(
+    val method: AppLockMethod = AppLockMethod.BOTH,
+    val hasPin: Boolean = false,
+    val hasPattern: Boolean = false,
+    val lockoutRemainingSec: Long = 0L
+)
+
 /**
  * Renders native WindowManager TYPE_APPLICATION_OVERLAY views over MT5/MT4.
  * - Full-screen lock overlays display the lion shield background, dark scrim, live HH:MM:SS countdown,
@@ -61,7 +80,11 @@ private class LockOverlayFrameLayout(
 class OverlayController(
     private val context: Context,
     private val onModeChosen: (AccountMode) -> Unit,
-    private val onUserDismissedOverlay: () -> Unit = {}
+    private val onUserDismissedOverlay: () -> Unit = {},
+    private val appLockVerifyPin: (String) -> Pair<Boolean, String> = { false to "PIN not configured." },
+    private val appLockVerifyPattern: (List<Int>) -> Pair<Boolean, String> = { false to "Pattern not configured." },
+    private val appLockStatusProvider: () -> AppLockOverlayConfig = { AppLockOverlayConfig() },
+    private val onMt5AppLockUnlocked: () -> Unit = {}
 ) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -110,6 +133,8 @@ class OverlayController(
 
             OverlayType.MONITOR_NEW_ORDER_BLOCK,
             OverlayType.PROP_SECOND_SETUP_BLOCK -> buildNewOrderBlockOverlay(decision) to fullScreenParams()
+
+            OverlayType.APP_LOCK_MT5 -> buildAppLockMt5Overlay(decision) to fullScreenParams()
 
             OverlayType.NONE -> return
         }
@@ -242,6 +267,8 @@ class OverlayController(
         // Dark contrast scrim so text stays sharp while the lion emblem remains visible
         val scrim = View(context).apply {
             setBackgroundColor(Color.parseColor("#99050608"))
+            isClickable = true
+            setOnTouchListener { _, _ -> true }
         }
         frame.addView(
             scrim,
@@ -597,6 +624,304 @@ class OverlayController(
         return root
     }
 
+    private fun buildAppLockMt5Overlay(decision: OverlayDecision): View {
+        val frame = LockOverlayFrameLayout(context) {
+            exitToHomeWithoutRevealingTradingApp()
+        }
+        frame.setBackgroundColor(Color.BLACK)
+
+        val bgImage = ImageView(context).apply {
+            setImageResource(R.drawable.protector_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        frame.addView(
+            bgImage,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val scrim = View(context).apply {
+            setBackgroundColor(Color.parseColor("#D9050608"))
+            isClickable = true
+            setOnTouchListener { _, _ -> true }
+        }
+        frame.addView(
+            scrim,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val cfg = appLockStatusProvider()
+        val effectiveMethod = when {
+            cfg.method == AppLockMethod.BOTH && cfg.hasPin && cfg.hasPattern -> AppLockMethod.BOTH
+            cfg.method == AppLockMethod.EITHER && cfg.hasPin && cfg.hasPattern -> AppLockMethod.EITHER
+            cfg.method == AppLockMethod.PIN_ONLY && cfg.hasPin -> AppLockMethod.PIN_ONLY
+            cfg.method == AppLockMethod.PATTERN_ONLY && cfg.hasPattern -> AppLockMethod.PATTERN_ONLY
+            cfg.hasPin -> AppLockMethod.PIN_ONLY
+            else -> AppLockMethod.PATTERN_ONLY
+        }
+
+        var pinPassed = false
+        var activeMode = if (effectiveMethod == AppLockMethod.PATTERN_ONLY) "PATTERN" else "PIN"
+        var enteredPin = ""
+
+        val scroll = ScrollView(context).apply {
+            isFillViewport = true
+        }
+        val outer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(42), dp(20), dp(32))
+        }
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(18), dp(20), dp(18), dp(20))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F012161E"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#283040"))
+            }
+        }
+
+        val titleView = TextView(context).apply {
+            text = decision.title.ifBlank { "Unlock MT5/MT4" }
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }.also { bannerTitleView = it }
+
+        val subtitleView = TextView(context).apply {
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(10))
+        }.also { bannerMessageView = it }
+
+        val feedbackView = TextView(context).apply {
+            setTextColor(Color.parseColor("#FF5252"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val modeSwitchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+            visibility = if (effectiveMethod == AppLockMethod.EITHER) View.VISIBLE else View.GONE
+        }
+
+        val pinContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val patternContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val dotViews = ArrayList<View>(AppLockCrypto.MAX_PIN_LENGTH)
+        val dotsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(12))
+        }
+        repeat(AppLockCrypto.MAX_PIN_LENGTH) {
+            val dot = View(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#1B202B"))
+                    setStroke(dp(1), Color.parseColor("#283040"))
+                }
+            }
+            dotViews.add(dot)
+            dotsRow.addView(
+                dot,
+                LinearLayout.LayoutParams(dp(13), dp(13)).apply {
+                    setMargins(dp(5), 0, dp(5), 0)
+                }
+            )
+        }
+
+        fun updatePinDots() {
+            dotViews.forEachIndexed { idx, v ->
+                val filled = idx < enteredPin.length
+                v.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(if (filled) "#FF5722" else "#1B202B"))
+                    setStroke(dp(1), Color.parseColor(if (filled) "#FF5722" else "#283040"))
+                }
+            }
+        }
+
+        fun refreshModeUi() {
+            val showMode = when (effectiveMethod) {
+                AppLockMethod.BOTH -> if (!pinPassed) "PIN" else "PATTERN"
+                AppLockMethod.PIN_ONLY -> "PIN"
+                AppLockMethod.PATTERN_ONLY -> "PATTERN"
+                AppLockMethod.EITHER -> activeMode
+            }
+            pinContainer.visibility = if (showMode == "PIN") View.VISIBLE else View.GONE
+            patternContainer.visibility = if (showMode == "PATTERN") View.VISIBLE else View.GONE
+            subtitleView.text = when (effectiveMethod) {
+                AppLockMethod.BOTH -> if (!pinPassed) "Step 1 of 2 — Enter your PIN" else "Step 2 of 2 — Draw your Pattern"
+                AppLockMethod.EITHER -> "Enter your PIN or draw your Pattern"
+                AppLockMethod.PIN_ONLY -> "Enter your PIN to unlock MT5/MT4"
+                AppLockMethod.PATTERN_ONLY -> "Draw your Pattern to unlock MT5/MT4"
+            }
+            subtitleView.setTextColor(
+                Color.parseColor(if (effectiveMethod == AppLockMethod.BOTH && pinPassed) "#2ECC71" else "#94A3B8")
+            )
+        }
+
+        if (effectiveMethod == AppLockMethod.EITHER) {
+            val pinTabBtn = styledButton("PIN", "#FF5722", "#FFFFFF") {
+                activeMode = "PIN"
+                feedbackView.text = ""
+                refreshModeUi()
+            }
+            val patTabBtn = styledButton("PATTERN", "#1B202B", "#CBD5E1") {
+                activeMode = "PATTERN"
+                feedbackView.text = ""
+                refreshModeUi()
+            }
+            modeSwitchRow.addView(pinTabBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) })
+            modeSwitchRow.addView(patTabBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginStart = dp(6) })
+        }
+
+        pinContainer.addView(dotsRow)
+
+        val keypadRows = listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9"),
+            listOf("C", "0", "DEL")
+        )
+        keypadRows.forEach { row ->
+            val rLayout = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            row.forEach { key ->
+                val btn = Button(context).apply {
+                    text = key
+                    isAllCaps = false
+                    setTextColor(Color.parseColor(if (key == "C" || key == "DEL") "#94A3B8" else "#F1F5F9"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (key.length > 1) 12f else 18f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0C0E12"))
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), Color.parseColor("#283040"))
+                    }
+                    setOnClickListener {
+                        when (key) {
+                            "C" -> enteredPin = ""
+                            "DEL" -> if (enteredPin.isNotEmpty()) enteredPin = enteredPin.dropLast(1)
+                            else -> if (enteredPin.length < AppLockCrypto.MAX_PIN_LENGTH) enteredPin += key
+                        }
+                        updatePinDots()
+                    }
+                }
+                rLayout.addView(
+                    btn,
+                    LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    }
+                )
+            }
+            pinContainer.addView(rLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+        val unlockPinBtn = styledButton("UNLOCK", "#FF5722", "#FFFFFF") {
+            if (enteredPin.length < AppLockCrypto.MIN_PIN_LENGTH) {
+                feedbackView.setTextColor(Color.parseColor("#FF5252"))
+                feedbackView.text = "Enter ${AppLockCrypto.MIN_PIN_LENGTH}–${AppLockCrypto.MAX_PIN_LENGTH} digits."
+                return@styledButton
+            }
+            val (ok, msg) = appLockVerifyPin(enteredPin)
+            enteredPin = ""
+            updatePinDots()
+            if (ok) {
+                if (effectiveMethod == AppLockMethod.BOTH) {
+                    pinPassed = true
+                    feedbackView.setTextColor(Color.parseColor("#2ECC71"))
+                    feedbackView.text = "PIN accepted. Now draw your Pattern."
+                    refreshModeUi()
+                } else {
+                    removeOverlay()
+                    onMt5AppLockUnlocked()
+                }
+            } else {
+                feedbackView.setTextColor(Color.parseColor("#FF5252"))
+                feedbackView.text = msg
+            }
+        }
+        pinContainer.addView(
+            unlockPinBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(10) }
+        )
+
+        val patternCanvas = PatternLockCanvasView(context) { dots ->
+            val (ok, msg) = appLockVerifyPattern(dots)
+            if (ok) {
+                removeOverlay()
+                onMt5AppLockUnlocked()
+            } else {
+                feedbackView.setTextColor(Color.parseColor("#FF5252"))
+                feedbackView.text = msg
+            }
+        }
+        patternContainer.addView(
+            patternCanvas,
+            LinearLayout.LayoutParams(dp(248), dp(248)).apply { bottomMargin = dp(8) }
+        )
+        val patHint = TextView(context).apply {
+            text = "Drag across at least 4 dots"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+        }
+        patternContainer.addView(patHint)
+
+        val noteView = TextView(context).apply {
+            text = decision.secondaryText.ifBlank { "Unlocks access only — active trading rules still apply." }
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        }.also { bannerSecondaryView = it }
+
+        val exitBtn = styledButton("EXIT TO HOME SCREEN", "#1B202B", "#E5E9F0") {
+            exitToHomeWithoutRevealingTradingApp()
+        }
+
+        card.addView(titleView)
+        card.addView(subtitleView)
+        card.addView(modeSwitchRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        card.addView(feedbackView)
+        card.addView(pinContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        card.addView(patternContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        card.addView(noteView)
+        card.addView(exitBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+
+        outer.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        scroll.addView(outer)
+        frame.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        refreshModeUi()
+        return frame
+    }
+
     private fun styledButton(
         label: String,
         bgHex: String,
@@ -623,5 +948,124 @@ class OverlayController(
             value.toFloat(),
             context.resources.displayMetrics
         ).toInt()
+    }
+}
+
+private class PatternLockCanvasView(
+    context: Context,
+    private val onPatternCompleted: (List<Int>) -> Unit
+) : View(context) {
+
+    private val selected = mutableListOf<Int>()
+    private var currentX: Float = 0f
+    private var currentY: Float = 0f
+    private var dragging: Boolean = false
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0C0E12")
+        style = Paint.Style.FILL
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#283040")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF5722")
+        style = Paint.Style.STROKE
+        strokeWidth = 10f
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val previewLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#AAFFAB40")
+        style = Paint.Style.STROKE
+        strokeWidth = 7f
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val dotHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val dotCenterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private fun dotCenter(index: Int): Pair<Float, Float> {
+        val col = index % 3
+        val row = index / 3
+        val cw = width / 3f
+        val ch = height / 3f
+        return (cw * (col + 0.5f)) to (ch * (row + 0.5f))
+    }
+
+    private fun hitDot(x: Float, y: Float): Int? {
+        val threshold = (width / 6f) * 0.78f
+        for (i in 0..8) {
+            val (cx, cy) = dotCenter(i)
+            if (hypot(x - cx, y - cy) <= threshold) return i
+        }
+        return null
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val r = 24f
+        canvas.drawRoundRect(2f, 2f, width - 2f, height - 2f, r, r, bgPaint)
+        canvas.drawRoundRect(2f, 2f, width - 2f, height - 2f, r, r, borderPaint)
+
+        for (i in 0 until selected.size - 1) {
+            val (sx, sy) = dotCenter(selected[i])
+            val (ex, ey) = dotCenter(selected[i + 1])
+            canvas.drawLine(sx, sy, ex, ey, linePaint)
+        }
+        if (dragging && selected.isNotEmpty()) {
+            val (sx, sy) = dotCenter(selected.last())
+            canvas.drawLine(sx, sy, currentX, currentY, previewLinePaint)
+        }
+
+        for (i in 0..8) {
+            val (cx, cy) = dotCenter(i)
+            val active = i in selected
+            dotHaloPaint.color = if (active) Color.parseColor("#44FF5722") else Color.parseColor("#FF1A202C")
+            dotCenterPaint.color = if (active) Color.parseColor("#FFFFAB40") else Color.parseColor("#FF64748B")
+            canvas.drawCircle(cx, cy, if (active) 32f else 24f, dotHaloPaint)
+            canvas.drawCircle(cx, cy, if (active) 13f else 9f, dotCenterPaint)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                selected.clear()
+                dragging = true
+                currentX = event.x
+                currentY = event.y
+                hitDot(event.x, event.y)?.let { selected.add(it) }
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                currentX = event.x
+                currentY = event.y
+                val hit = hitDot(event.x, event.y)
+                if (hit != null && hit !in selected) {
+                    selected.add(hit)
+                }
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                dragging = false
+                val result = selected.toList()
+                selected.clear()
+                invalidate()
+                if (event.actionMasked == MotionEvent.ACTION_UP && result.isNotEmpty()) {
+                    onPatternCompleted(result)
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }

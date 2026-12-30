@@ -114,8 +114,8 @@ export function evaluateSastSession(epochMs: number, rules: RulesConfig): SastEv
 
   const londonStart = toMinutes(rules.londonStart, 8 * 60 + 50);
   const londonEnd = toMinutes(rules.londonEnd, 11 * 60);
-  const nyStart = toMinutes(rules.newYorkStart, 14 * 60 + 50);
-  const nyEnd = toMinutes(rules.newYorkEnd, 16 * 60 + 30);
+  const nyStart = toMinutes(rules.newYorkStart, 14 * 60 + 30);
+  const nyEnd = toMinutes(rules.newYorkEnd, 17 * 60);
 
   const inLondon = nowMinutes >= londonStart && nowMinutes < londonEnd;
   const inNy = nowMinutes >= nyStart && nowMinutes < nyEnd;

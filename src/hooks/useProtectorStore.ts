@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccountMode,
+  AppLockConfig,
+  AppLockMethod,
   BYPASS_REQUEST_META,
   EventLogEntry,
   GUARD_CONTROL_KEYS,
@@ -19,6 +21,15 @@ import {
   getNextLondonEffective,
   getTodayDateSast,
 } from '../utils/sastClock';
+import {
+  LOCKOUT_DURATION_MS,
+  MAX_FAILED_ATTEMPTS,
+  hashLockSecret,
+  isValidPattern,
+  isValidPin,
+  patternToKey,
+  verifyLockSecret,
+} from '../utils/appLockCrypto';
 
 const STORAGE_KEY = 'the_protector_web_preview_v3';
 const TIER1_DELAY_MS = 24 * 60 * 60 * 1000; // Exact 24h after Save
@@ -55,8 +66,8 @@ function createInitialState(nowMs: number): PersistedProtectorState {
       countdownMinutes: 2,
       londonStart: '08:50',
       londonEnd: '11:00',
-      newYorkStart: '14:50',
-      newYorkEnd: '16:30',
+      newYorkStart: '14:30',
+      newYorkEnd: '17:00',
       setupsPerSession: 1,
       liveDepositsPerSession: 1,
       ratioFirstPct: 40,
@@ -81,6 +92,15 @@ function createInitialState(nowMs: number): PersistedProtectorState {
     timeTamperDetected: false,
     timeTamperReason: '',
     testingBypassEnabled: false,
+    appLock: {
+      enabled: false,
+      lockMt5Enabled: true,
+      method: 'BOTH',
+      pinHash: '',
+      patternHash: '',
+      failedAttempts: 0,
+      lockoutUntilEpochMs: 0,
+    },
     events: [],
   };
 }
@@ -107,8 +127,12 @@ function loadState(): PersistedProtectorState {
       ...base,
       ...parsed,
       permissions: { ...base.permissions, ...(parsed.permissions ?? {}) },
-      activeRules: { ...base.activeRules, ...(parsed.activeRules ?? {}) },
-      pendingTier2Items: parsed.pendingTier2Items ?? {},
+      activeRules: { ...base.activeRules, ...(parsed.activeRules ?? {}), liveDepositsPerSession: 1 },
+      pendingTier2Items: (() => {
+        const cleaned = { ...(parsed.pendingTier2Items ?? {}) };
+        delete cleaned.liveDepositsPerSession;
+        return cleaned;
+      })(),
       pendingSessionTimes: parsed.pendingSessionTimes ?? null,
       guardControls: guards,
       fomoProtectionEnabled: parsed.fomoProtectionEnabled ?? false,
@@ -119,6 +143,15 @@ function loadState(): PersistedProtectorState {
       fomoPendingOffEpochMs: parsed.fomoPendingOffEpochMs ?? 0,
       fomoPendingOffLabelSast: parsed.fomoPendingOffLabelSast ?? '',
       testingBypassEnabled: parsed.testingBypassEnabled ?? false,
+      appLock: {
+        enabled: parsed.appLock?.enabled ?? false,
+        lockMt5Enabled: parsed.appLock?.lockMt5Enabled ?? true,
+        method: parsed.appLock?.method ?? 'BOTH',
+        pinHash: parsed.appLock?.pinHash ?? '',
+        patternHash: parsed.appLock?.patternHash ?? '',
+        failedAttempts: parsed.appLock?.failedAttempts ?? 0,
+        lockoutUntilEpochMs: parsed.appLock?.lockoutUntilEpochMs ?? 0,
+      },
       events: Array.isArray(parsed.events) ? parsed.events : [],
     };
   } catch {
@@ -233,7 +266,7 @@ function applyTier2ItemToRules(rules: RulesConfig, item: PendingTier2Item): Rule
     case 'countdownMinutes':
       return { ...rules, countdownMinutes: typeof item.value === 'number' ? Math.max(1, Math.min(60, Math.round(item.value))) : rules.countdownMinutes };
     case 'liveDepositsPerSession':
-      return { ...rules, liveDepositsPerSession: typeof item.value === 'number' ? Math.max(1, Math.min(10, Math.round(item.value))) : rules.liveDepositsPerSession };
+      return { ...rules, liveDepositsPerSession: 1 };
     case 'propFirmModeEnabled':
       return { ...rules, propFirmModeEnabled: Boolean(item.value) };
   }
@@ -677,6 +710,9 @@ export function useProtectorStore() {
   // ---- TIER 2 PER-SETTING SAVE / RESTART / CANCEL ----
   const saveTier2Setting = useCallback(
     (key: Tier2FieldKey, value: number | boolean | null): { ok: boolean; message: string } => {
+      if (key === 'liveDepositsPerSession') {
+        return { ok: false, message: 'Live accounts are locked to strictly 1 deposit per session.' };
+      }
       const current = getMonotonicNow();
       const savedSast = formatDateTimeSast(current);
       const { effectiveDateSast, effectiveEpochMs, londonLabel } = getNextLondonEffective(
@@ -1089,5 +1125,155 @@ export function useProtectorStore() {
     setTestingBypass,
     applyAllPendingNowForTesting,
     syncNetworkUtc,
+    setAppLockPin: useCallback(async (pin: string): Promise<{ ok: boolean; message: string }> => {
+      const clean = pin.trim();
+      if (!isValidPin(clean)) return { ok: false, message: 'PIN must be 4 to 6 digits.' };
+      const hash = await hashLockSecret(clean);
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        appLock: { ...prev.appLock, pinHash: hash },
+        events: appendLog(prev.events, 'SECURITY', 'App Lock PIN updated', now, prev.testingBypassEnabled),
+      }));
+      return { ok: true, message: 'PIN saved.' };
+    }, [getMonotonicNow]),
+    setAppLockPattern: useCallback(async (dots: number[]): Promise<{ ok: boolean; message: string }> => {
+      if (!isValidPattern(dots)) return { ok: false, message: 'Pattern must connect at least 4 dots.' };
+      const hash = await hashLockSecret(patternToKey(dots));
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        appLock: { ...prev.appLock, patternHash: hash },
+        events: appendLog(prev.events, 'SECURITY', 'App Lock Pattern updated', now, prev.testingBypassEnabled),
+      }));
+      return { ok: true, message: 'Pattern saved.' };
+    }, [getMonotonicNow]),
+    setAppLockMethod: useCallback((method: AppLockMethod): { ok: boolean; message: string } => {
+      const al: AppLockConfig = state.appLock;
+      if (method === 'BOTH' && (!al.pinHash || !al.patternHash)) {
+        return { ok: false, message: 'Set both a PIN and a Pattern first.' };
+      }
+      if (method === 'PIN_ONLY' && !al.pinHash) {
+        return { ok: false, message: 'Set a PIN first.' };
+      }
+      if (method === 'PATTERN_ONLY' && !al.patternHash) {
+        return { ok: false, message: 'Set a Pattern first.' };
+      }
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        appLock: { ...prev.appLock, method },
+        events: appendLog(prev.events, 'SECURITY', `App Lock method set to ${method}`, now, prev.testingBypassEnabled),
+      }));
+      return { ok: true, message: 'Unlock requirement updated.' };
+    }, [state.appLock, getMonotonicNow]),
+    setAppLockEnabled: useCallback((enabled: boolean): { ok: boolean; message: string } => {
+      const al = state.appLock;
+      if (enabled && !al.pinHash && !al.patternHash) {
+        return { ok: false, message: 'Set a PIN or Pattern before enabling App Lock.' };
+      }
+      const resolvedMethod: AppLockMethod = enabled
+        ? al.pinHash && al.patternHash
+          ? al.method
+          : al.pinHash
+            ? 'PIN_ONLY'
+            : 'PATTERN_ONLY'
+        : al.method;
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        appLock: { ...prev.appLock, enabled, method: resolvedMethod },
+        events: appendLog(
+          prev.events,
+          'SECURITY',
+          enabled ? 'App Lock enabled' : 'App Lock disabled',
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: enabled ? 'App Lock enabled.' : 'App Lock disabled.' };
+    }, [state.appLock, getMonotonicNow]),
+    setAppLockMt5Enabled: useCallback((enabled: boolean): { ok: boolean; message: string } => {
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        appLock: { ...prev.appLock, lockMt5Enabled: enabled },
+        events: appendLog(
+          prev.events,
+          'SECURITY',
+          enabled ? 'MT5/MT4 PIN/Pattern lock enabled' : 'MT5/MT4 PIN/Pattern lock disabled',
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: enabled ? 'MT5/MT4 lock enabled.' : 'MT5/MT4 lock disabled.' };
+    }, [getMonotonicNow]),
+    verifyAppLockPin: useCallback(async (pin: string): Promise<{ ok: boolean; message: string }> => {
+      const now = Date.now();
+      const al = state.appLock;
+      if (al.lockoutUntilEpochMs > now) {
+        const rem = Math.ceil((al.lockoutUntilEpochMs - now) / 1000);
+        return { ok: false, message: `Too many wrong attempts. Wait ${rem}s.` };
+      }
+      if (!al.pinHash) return { ok: false, message: 'No PIN is configured.' };
+      const ok = await verifyLockSecret(pin.trim(), al.pinHash);
+      if (ok) {
+        setState((prev) => ({
+          ...prev,
+          appLock: { ...prev.appLock, failedAttempts: 0, lockoutUntilEpochMs: 0 },
+        }));
+        return { ok: true, message: 'PIN verified.' };
+      }
+      const nextAttempts = al.failedAttempts + 1;
+      const lockoutUntil = nextAttempts >= MAX_FAILED_ATTEMPTS ? now + LOCKOUT_DURATION_MS : 0;
+      setState((prev) => ({
+        ...prev,
+        appLock: {
+          ...prev.appLock,
+          failedAttempts: lockoutUntil > 0 ? 0 : nextAttempts,
+          lockoutUntilEpochMs: lockoutUntil,
+        },
+        events: lockoutUntil > 0
+          ? appendLog(prev.events, 'SECURITY', 'App Lock: 5 wrong attempts — locked for 30s', now, prev.testingBypassEnabled)
+          : prev.events,
+      }));
+      if (lockoutUntil > 0) return { ok: false, message: 'Too many wrong attempts. Wait 30s.' };
+      const left = Math.max(1, MAX_FAILED_ATTEMPTS - nextAttempts);
+      return { ok: false, message: `Incorrect PIN (${left} attempts left before cooldown).` };
+    }, [state.appLock]),
+    verifyAppLockPattern: useCallback(async (dots: number[]): Promise<{ ok: boolean; message: string }> => {
+      const now = Date.now();
+      const al = state.appLock;
+      if (al.lockoutUntilEpochMs > now) {
+        const rem = Math.ceil((al.lockoutUntilEpochMs - now) / 1000);
+        return { ok: false, message: `Too many wrong attempts. Wait ${rem}s.` };
+      }
+      if (!al.patternHash) return { ok: false, message: 'No Pattern is configured.' };
+      if (!isValidPattern(dots)) return { ok: false, message: 'Connect at least 4 dots.' };
+      const ok = await verifyLockSecret(patternToKey(dots), al.patternHash);
+      if (ok) {
+        setState((prev) => ({
+          ...prev,
+          appLock: { ...prev.appLock, failedAttempts: 0, lockoutUntilEpochMs: 0 },
+        }));
+        return { ok: true, message: 'Pattern verified.' };
+      }
+      const nextAttempts = al.failedAttempts + 1;
+      const lockoutUntil = nextAttempts >= MAX_FAILED_ATTEMPTS ? now + LOCKOUT_DURATION_MS : 0;
+      setState((prev) => ({
+        ...prev,
+        appLock: {
+          ...prev.appLock,
+          failedAttempts: lockoutUntil > 0 ? 0 : nextAttempts,
+          lockoutUntilEpochMs: lockoutUntil,
+        },
+        events: lockoutUntil > 0
+          ? appendLog(prev.events, 'SECURITY', 'App Lock: 5 wrong attempts — locked for 30s', now, prev.testingBypassEnabled)
+          : prev.events,
+      }));
+      if (lockoutUntil > 0) return { ok: false, message: 'Too many wrong attempts. Wait 30s.' };
+      const left = Math.max(1, MAX_FAILED_ATTEMPTS - nextAttempts);
+      return { ok: false, message: `Incorrect Pattern (${left} attempts left before cooldown).` };
+    }, [state.appLock]),
   };
 }

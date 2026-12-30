@@ -1,6 +1,7 @@
 package com.theprotector.mt5.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,10 +37,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.theprotector.mt5.data.model.AppLockMethod
 import com.theprotector.mt5.data.model.PendingTier2Item
 import com.theprotector.mt5.data.model.ProtectorUiState
 import com.theprotector.mt5.data.model.Tier2FieldKey
 import com.theprotector.mt5.domain.SessionClock
+import com.theprotector.mt5.security.AppLockCrypto
 import com.theprotector.mt5.ui.theme.BorderSubtle
 import com.theprotector.mt5.ui.theme.DangerRed
 import com.theprotector.mt5.ui.theme.EmberAmber
@@ -55,7 +58,14 @@ fun SettingsScreen(
     onSaveTier2Setting: (Tier2FieldKey, String, (Boolean, String) -> Unit) -> Unit,
     onCancelPendingTier2Setting: (Tier2FieldKey) -> Unit,
     onSaveSessionTimes: (String, String, String, String, (Boolean, String) -> Unit) -> Unit,
-    onCancelPendingSessionTimes: () -> Unit
+    onCancelPendingSessionTimes: () -> Unit,
+    onSetAppLockPin: (String, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onSetAppLockPattern: (List<Int>, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onSetAppLockMethod: (AppLockMethod, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onSetAppLockEnabled: (Boolean, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onSetAppLockMt5Enabled: (Boolean, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onVerifyCurrentPin: (String) -> Pair<Boolean, String> = { false to "Not available" },
+    onVerifyCurrentPattern: (List<Int>) -> Pair<Boolean, String> = { false to "Not available" }
 ) {
     val active = state.activeRules
     val pending = state.pendingTier2Items
@@ -73,9 +83,6 @@ fun SettingsScreen(
     }
     var countdownMins by remember(active.countdownMinutes, pending[Tier2FieldKey.COUNTDOWN_MINUTES]?.encodedValue) {
         mutableStateOf(pending[Tier2FieldKey.COUNTDOWN_MINUTES]?.encodedValue ?: active.countdownMinutes.toString())
-    }
-    var liveDeposits by remember(active.liveDepositsPerSession, pending[Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION]?.encodedValue) {
-        mutableStateOf(pending[Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION]?.encodedValue ?: active.liveDepositsPerSession.toString())
     }
     var propFirmModeEnabled by remember(active.propFirmModeEnabled, pending[Tier2FieldKey.PROP_FIRM_MODE]?.encodedValue) {
         mutableStateOf(
@@ -100,7 +107,6 @@ fun SettingsScreen(
     var lotFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var riskFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var timerFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-    var depositsFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var propModeFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var tier1Feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
@@ -190,23 +196,31 @@ fun SettingsScreen(
             RuleField("SL Timer (min, 1-60)", countdownMins, { countdownMins = it }, KeyboardType.Number, true, Modifier.fillMaxWidth())
         }
 
-        SettingsRuleCard(
-            title = "Live Deposits per Session",
-            activeValue = active.liveDepositsPerSession.toString(),
-            pendingItem = pending[Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION],
-            trustedNowMs = state.lastTrustedEpochMs,
-            feedback = depositsFeedback,
-            onCancel = { onCancelPendingTier2Setting(Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION) },
-            onSave = {
-                val v = liveDeposits.toIntOrNull()
-                if (v == null || v !in 1..10) {
-                    depositsFeedback = false to "Live deposits must be between 1 and 10."
-                } else {
-                    onSaveTier2Setting(Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION, v.toString()) { ok, msg -> depositsFeedback = ok to msg }
-                }
-            }
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, BorderSubtle)
         ) {
-            RuleField("Live Deposits / Session (1-10)", liveDeposits, { liveDeposits = it }, KeyboardType.Number, true, Modifier.fillMaxWidth())
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Live Deposits per Session",
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Active: 1 (Fixed)",
+                    color = EmberAmber,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Live accounts are strictly limited to 1 deposit per session. A 2nd deposit or top-up in the same session locks MetaTrader until the next session.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
         }
 
         SettingsRuleCard(
@@ -332,6 +346,332 @@ fun SettingsScreen(
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
+
+        AppLockSettingsCard(
+            state = state,
+            onSetAppLockPin = onSetAppLockPin,
+            onSetAppLockPattern = onSetAppLockPattern,
+            onSetAppLockMethod = onSetAppLockMethod,
+            onSetAppLockEnabled = onSetAppLockEnabled,
+            onSetAppLockMt5Enabled = onSetAppLockMt5Enabled,
+            onVerifyCurrentPin = onVerifyCurrentPin,
+            onVerifyCurrentPattern = onVerifyCurrentPattern
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun AppLockSettingsCard(
+    state: ProtectorUiState,
+    onSetAppLockPin: (String, (Boolean, String) -> Unit) -> Unit,
+    onSetAppLockPattern: (List<Int>, (Boolean, String) -> Unit) -> Unit,
+    onSetAppLockMethod: (AppLockMethod, (Boolean, String) -> Unit) -> Unit,
+    onSetAppLockEnabled: (Boolean, (Boolean, String) -> Unit) -> Unit,
+    onSetAppLockMt5Enabled: (Boolean, (Boolean, String) -> Unit) -> Unit,
+    onVerifyCurrentPin: (String) -> Pair<Boolean, String>,
+    onVerifyCurrentPattern: (List<Int>) -> Pair<Boolean, String>
+) {
+    val appLock = state.appLock
+    var pinDraft by remember { mutableStateOf("") }
+    var pinConfirm by remember { mutableStateOf("") }
+    var pinSetupStep by remember { mutableStateOf(0) } // 0=hidden, 1=enter, 2=confirm
+    var patternDraft by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var patternSetupStep by remember { mutableStateOf(0) } // 0=hidden, 1=draw, 2=confirm
+    var lockFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    var confirmDisableMode by remember { mutableStateOf<String?>(null) } // "PIN" | "PATTERN" | null
+    var disablePinInput by remember { mutableStateOf("") }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = BorderStroke(1.dp, if (appLock.enabled) SafeGreen.copy(alpha = 0.55f) else BorderSubtle)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "App & MT5/MT4 Lock (PIN & Pattern)",
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Status: ${if (appLock.enabled) "ON (${appLock.method.label})" else "OFF"}  |  PIN: ${if (appLock.hasPin) "Set" else "Not set"}  |  Pattern: ${if (appLock.hasPattern) "Set" else "Not set"}",
+                color = if (appLock.enabled) SafeGreen else TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "Protects The Protector app and MetaTrader 5 / MetaTrader 4 with your PIN and Pattern. Unlocking grants access only — active session, drawdown, deposit, and 24h Guard locks still stay enforced.",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Enable App Lock", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Switch(
+                    checked = appLock.enabled,
+                    onCheckedChange = { turnOn ->
+                        if (turnOn) {
+                            onSetAppLockEnabled(true) { ok, msg -> lockFeedback = ok to msg }
+                        } else if (appLock.hasPin || appLock.hasPattern) {
+                            confirmDisableMode = if (appLock.hasPin) "PIN" else "PATTERN"
+                            disablePinInput = ""
+                            lockFeedback = true to "Verify your current ${if (appLock.hasPin) "PIN" else "Pattern"} to turn OFF App Lock."
+                        } else {
+                            onSetAppLockEnabled(false) { ok, msg -> lockFeedback = ok to msg }
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = SafeGreen
+                    )
+                )
+            }
+
+            if (confirmDisableMode != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1F1616), RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (confirmDisableMode == "PIN") "Enter current PIN to disable App Lock" else "Draw current Pattern to disable App Lock",
+                        color = DangerRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (confirmDisableMode == "PIN") {
+                        RuleField("Current PIN", disablePinInput, { disablePinInput = it.filter { ch -> ch in '0'..'9' }.take(6) }, KeyboardType.NumberPassword, true, Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val (ok, msg) = onVerifyCurrentPin(disablePinInput)
+                                    if (ok) {
+                                        confirmDisableMode = null
+                                        disablePinInput = ""
+                                        onSetAppLockEnabled(false) { sOk, sMsg -> lockFeedback = sOk to sMsg }
+                                    } else {
+                                        lockFeedback = false to msg
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).height(38.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                            ) { Text("CONFIRM OFF", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = { confirmDisableMode = null; disablePinInput = "" },
+                                modifier = Modifier.weight(1f).height(38.dp),
+                                shape = RoundedCornerShape(8.dp)
+                            ) { Text("CANCEL", color = TextSecondary, fontSize = 11.sp) }
+                        }
+                    } else {
+                        PatternLockPad(onPatternCompleted = { dots ->
+                            val (ok, msg) = onVerifyCurrentPattern(dots)
+                            if (ok) {
+                                confirmDisableMode = null
+                                onSetAppLockEnabled(false) { sOk, sMsg -> lockFeedback = sOk to sMsg }
+                            } else {
+                                lockFeedback = false to msg
+                            }
+                        })
+                        OutlinedButton(
+                            onClick = { confirmDisableMode = null },
+                            modifier = Modifier.fillMaxWidth().height(36.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) { Text("CANCEL", color = TextSecondary, fontSize = 11.sp) }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Require Lock on MT5 & MT4", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Switch(
+                    checked = appLock.lockMt5Enabled,
+                    onCheckedChange = { checked ->
+                        onSetAppLockMt5Enabled(checked) { ok, msg -> lockFeedback = ok to msg }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = FlameOrange
+                    )
+                )
+            }
+
+            Text("Unlock Requirement", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AppLockMethod.entries.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        pair.forEach { method ->
+                            val selected = appLock.method == method
+                            OutlinedButton(
+                                onClick = {
+                                    onSetAppLockMethod(method) { ok, msg -> lockFeedback = ok to msg }
+                                },
+                                modifier = Modifier.weight(1f).height(38.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (selected) FlameOrange else BorderSubtle)
+                            ) {
+                                Text(
+                                    text = method.label,
+                                    color = if (selected) FlameOrange else TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        patternSetupStep = 0
+                        pinSetupStep = 1
+                        pinDraft = ""
+                        pinConfirm = ""
+                        lockFeedback = null
+                    },
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
+                ) {
+                    Text(if (appLock.hasPin) "CHANGE PIN" else "SET PIN", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = {
+                        pinSetupStep = 0
+                        patternSetupStep = 1
+                        patternDraft = emptyList()
+                        lockFeedback = null
+                    },
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
+                ) {
+                    Text(if (appLock.hasPattern) "CHANGE PATTERN" else "SET PATTERN", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (pinSetupStep > 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0C0E12), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (pinSetupStep == 1) "Enter new PIN (4–6 digits)" else "Confirm new PIN",
+                        color = EmberAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    PinKeypadPad(
+                        pin = if (pinSetupStep == 1) pinDraft else pinConfirm,
+                        submitLabel = if (pinSetupStep == 1) "NEXT" else "SAVE PIN",
+                        onPinChange = { next ->
+                            if (pinSetupStep == 1) pinDraft = next else pinConfirm = next
+                        },
+                        onSubmit = {
+                            if (pinSetupStep == 1) {
+                                if (!AppLockCrypto.isValidPin(pinDraft)) {
+                                    lockFeedback = false to "PIN must be 4 to 6 digits."
+                                } else {
+                                    pinSetupStep = 2
+                                    pinConfirm = ""
+                                }
+                            } else {
+                                if (pinDraft != pinConfirm) {
+                                    lockFeedback = false to "PINs do not match. Try again."
+                                    pinConfirm = ""
+                                } else {
+                                    val chosen = pinDraft
+                                    pinSetupStep = 0
+                                    pinDraft = ""
+                                    pinConfirm = ""
+                                    onSetAppLockPin(chosen) { ok, msg -> lockFeedback = ok to msg }
+                                }
+                            }
+                        }
+                    )
+                    OutlinedButton(
+                        onClick = { pinSetupStep = 0; pinDraft = ""; pinConfirm = "" },
+                        modifier = Modifier.fillMaxWidth().height(36.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) { Text("CANCEL", color = TextSecondary, fontSize = 11.sp) }
+                }
+            }
+
+            if (patternSetupStep > 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0C0E12), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (patternSetupStep == 1) "Draw new Pattern (at least 4 dots)" else "Draw Pattern again to confirm",
+                        color = EmberAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    PatternLockPad(onPatternCompleted = { dots ->
+                        if (patternSetupStep == 1) {
+                            if (!AppLockCrypto.isValidPattern(dots)) {
+                                lockFeedback = false to "Pattern must connect at least 4 dots."
+                            } else {
+                                patternDraft = dots
+                                patternSetupStep = 2
+                                lockFeedback = true to "Pattern captured. Draw again to confirm."
+                            }
+                        } else {
+                            if (dots != patternDraft) {
+                                lockFeedback = false to "Patterns do not match. Draw again."
+                            } else {
+                                patternSetupStep = 0
+                                patternDraft = emptyList()
+                                onSetAppLockPattern(dots) { ok, msg -> lockFeedback = ok to msg }
+                            }
+                        }
+                    })
+                    OutlinedButton(
+                        onClick = { patternSetupStep = 0; patternDraft = emptyList() },
+                        modifier = Modifier.fillMaxWidth().height(36.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) { Text("CANCEL", color = TextSecondary, fontSize = 11.sp) }
+                }
+            }
+
+            lockFeedback?.let { (ok, msg) ->
+                Text(
+                    text = msg,
+                    color = if (ok) SafeGreen else DangerRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 

@@ -8,6 +8,8 @@ import com.theprotector.mt5.data.db.EventLogEntity
 import com.theprotector.mt5.data.db.ProtectorDatabase
 import com.theprotector.mt5.data.db.RulesEntity
 import com.theprotector.mt5.data.model.AccountMode
+import com.theprotector.mt5.data.model.AppLockMethod
+import com.theprotector.mt5.data.model.AppLockState
 import com.theprotector.mt5.data.model.BypassRequestType
 import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
 import com.theprotector.mt5.data.model.GuardControlState
@@ -29,6 +31,7 @@ import com.theprotector.mt5.domain.DisciplineEngine
 import com.theprotector.mt5.domain.NetworkTimeSync
 import com.theprotector.mt5.domain.SessionClock
 import com.theprotector.mt5.overlay.OverlayController
+import com.theprotector.mt5.security.AppLockCrypto
 import com.theprotector.mt5.util.AlertNotifier
 import com.theprotector.mt5.util.PermissionChecker
 import kotlinx.coroutines.CoroutineScope
@@ -64,8 +67,29 @@ class ProtectorRepository(private val context: Context) {
                     latestSnapshot = latestSnapshot.copy(isMt5Foreground = false)
                     blockedSettingsReason = null
                     lastSettingsBlockElapsedMs = 0L
+                    lastHardLockKickElapsedMs = 0L
                     currentOverlayType = OverlayType.NONE
                     evaluateLocked(false, null, null)
+                }
+            }
+        },
+        appLockVerifyPin = { pin -> verifyAppLockPinSync(pin) },
+        appLockVerifyPattern = { dots -> verifyAppLockPatternSync(dots) },
+        appLockStatusProvider = {
+            com.theprotector.mt5.overlay.AppLockOverlayConfig(
+                method = appLockMethodCached,
+                hasPin = appLockHasPinCached,
+                hasPattern = appLockHasPatternCached,
+                lockoutRemainingSec = getAppLockLockoutRemainingSec()
+            )
+        },
+        onMt5AppLockUnlocked = {
+            mt5UnlockedForCurrentVisit = true
+            lastMt5UnlockedVisitSeenMs = SessionClock.elapsedRealtime()
+            scope.launch {
+                mutex.withLock {
+                    logEvent("SECURITY", "MT5/MT4 unlocked via App Lock", System.currentTimeMillis())
+                    evaluateLocked(null, null, null)
                 }
             }
         }
@@ -107,6 +131,81 @@ class ProtectorRepository(private val context: Context) {
     @Volatile
     private var currentOverlayType: OverlayType = OverlayType.NONE
 
+    @Volatile
+    private var activeRulesCached: RulesConfig = RulesConfig()
+
+    @Volatile
+    private var sessionLockedCached: Boolean = false
+
+    @Volatile
+    private var lockedUntilEpochMsCached: Long = 0L
+
+    @Volatile
+    private var lockedUntilLabelCached: String = ""
+
+    @Volatile
+    private var lockReasonCached: String = ""
+
+    @Volatile
+    private var monitorLockActiveCached: Boolean = false
+
+    @Volatile
+    private var lastKnownOpenPositionsCached: Int = 0
+
+    @Volatile
+    private var tamperDetectedCached: Boolean = false
+
+    @Volatile
+    private var tamperReasonCached: String = ""
+
+    @Volatile
+    private var lastTrustedWallMsCached: Long = 0L
+
+    @Volatile
+    private var lastTrustedElapsedMsCached: Long = 0L
+
+    @Volatile
+    private var lastTrustedBootCountCached: Int = -1
+
+    @Volatile
+    private var lastHardLockKickElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastHardLockTickElapsedMs: Long = 0L
+
+    @Volatile
+    private var appLockEnabledCached: Boolean = false
+
+    @Volatile
+    private var appLockMt5EnabledCached: Boolean = true
+
+    @Volatile
+    private var appLockMethodCached: AppLockMethod = AppLockMethod.BOTH
+
+    @Volatile
+    private var appLockHasPinCached: Boolean = false
+
+    @Volatile
+    private var appLockHasPatternCached: Boolean = false
+
+    @Volatile
+    private var appLockPinHashCached: String = ""
+
+    @Volatile
+    private var appLockPatternHashCached: String = ""
+
+    @Volatile
+    private var appLockFailedAttemptsCached: Int = 0
+
+    @Volatile
+    private var appLockLockoutUntilMsCached: Long = 0L
+
+    @Volatile
+    private var mt5UnlockedForCurrentVisit: Boolean = false
+
+    @Volatile
+    private var lastMt5UnlockedVisitSeenMs: Long = 0L
+
     fun isFullLockOverlayActive(): Boolean {
         return when (currentOverlayType) {
             OverlayType.ACCESSIBILITY_OFF_LOCK,
@@ -116,9 +215,259 @@ class ProtectorRepository(private val context: Context) {
             OverlayType.SESSION_FULL_LOCK,
             OverlayType.MODE_PROMPT,
             OverlayType.MONITOR_NEW_ORDER_BLOCK,
-            OverlayType.PROP_SECOND_SETUP_BLOCK -> true
+            OverlayType.PROP_SECOND_SETUP_BLOCK,
+            OverlayType.APP_LOCK_MT5 -> true
             else -> false
         }
+    }
+
+    private fun isAppLockRequiredForMt5(): Boolean {
+        if (!appLockEnabledCached || !appLockMt5EnabledCached) return false
+        val hasAnyConfigured = appLockHasPinCached || appLockHasPatternCached
+        if (!hasAnyConfigured) return false
+        return !mt5UnlockedForCurrentVisit
+    }
+
+    fun getAppLockLockoutRemainingSec(): Long {
+        val rem = appLockLockoutUntilMsCached - System.currentTimeMillis()
+        return if (rem > 0L) ((rem + 999L) / 1000L) else 0L
+    }
+
+    private fun recordAppLockFailureSync() {
+        val nextAttempts = appLockFailedAttemptsCached + 1
+        val nextLockout = if (nextAttempts >= AppLockCrypto.MAX_FAILED_ATTEMPTS) {
+            System.currentTimeMillis() + AppLockCrypto.LOCKOUT_DURATION_MS
+        } else {
+            0L
+        }
+        appLockFailedAttemptsCached = if (nextLockout > 0L) 0 else nextAttempts
+        appLockLockoutUntilMsCached = nextLockout
+        val saveAttempts = appLockFailedAttemptsCached
+        scope.launch {
+            dataStore.setAppLockLockout(saveAttempts, nextLockout)
+            if (nextLockout > 0L) {
+                logEvent("SECURITY", "App Lock: 5 wrong attempts — locked for 30s", System.currentTimeMillis())
+            }
+        }
+    }
+
+    private fun clearAppLockFailuresSync() {
+        if (appLockFailedAttemptsCached != 0 || appLockLockoutUntilMsCached != 0L) {
+            appLockFailedAttemptsCached = 0
+            appLockLockoutUntilMsCached = 0L
+            scope.launch {
+                dataStore.setAppLockLockout(0, 0L)
+            }
+        }
+    }
+
+    fun verifyAppLockPinSync(pin: String): Pair<Boolean, String> {
+        val rem = getAppLockLockoutRemainingSec()
+        if (rem > 0L) return false to "Too many wrong attempts. Wait ${rem}s."
+        if (appLockPinHashCached.isBlank()) return false to "No PIN is configured."
+        val ok = AppLockCrypto.verifySecret(pin.trim(), appLockPinHashCached)
+        return if (ok) {
+            clearAppLockFailuresSync()
+            true to "PIN verified."
+        } else {
+            recordAppLockFailureSync()
+            val afterRem = getAppLockLockoutRemainingSec()
+            if (afterRem > 0L) {
+                false to "Too many wrong attempts. Wait ${afterRem}s."
+            } else {
+                val left = (AppLockCrypto.MAX_FAILED_ATTEMPTS - appLockFailedAttemptsCached).coerceAtLeast(1)
+                false to "Incorrect PIN ($left attempts left before cooldown)."
+            }
+        }
+    }
+
+    fun verifyAppLockPatternSync(dots: List<Int>): Pair<Boolean, String> {
+        val rem = getAppLockLockoutRemainingSec()
+        if (rem > 0L) return false to "Too many wrong attempts. Wait ${rem}s."
+        if (appLockPatternHashCached.isBlank()) return false to "No Pattern is configured."
+        if (!AppLockCrypto.isValidPattern(dots)) return false to "Connect at least 4 dots."
+        val ok = AppLockCrypto.verifySecret(AppLockCrypto.patternToKey(dots), appLockPatternHashCached)
+        return if (ok) {
+            clearAppLockFailuresSync()
+            true to "Pattern verified."
+        } else {
+            recordAppLockFailureSync()
+            val afterRem = getAppLockLockoutRemainingSec()
+            if (afterRem > 0L) {
+                false to "Too many wrong attempts. Wait ${afterRem}s."
+            } else {
+                val left = (AppLockCrypto.MAX_FAILED_ATTEMPTS - appLockFailedAttemptsCached).coerceAtLeast(1)
+                false to "Incorrect Pattern ($left attempts left before cooldown)."
+            }
+        }
+    }
+
+    suspend fun setAppLockPin(pin: String): Pair<Boolean, String> = mutex.withLock {
+        val clean = pin.trim()
+        if (!AppLockCrypto.isValidPin(clean)) {
+            return@withLock false to "PIN must be 4 to 6 digits."
+        }
+        val hash = AppLockCrypto.hashSecret(clean)
+        dataStore.setAppLockPinHash(hash)
+        appLockPinHashCached = hash
+        appLockHasPinCached = true
+        logEvent("SECURITY", "App Lock PIN updated", System.currentTimeMillis())
+        evaluateLocked(null, null, null)
+        return@withLock true to "PIN saved."
+    }
+
+    suspend fun setAppLockPattern(dots: List<Int>): Pair<Boolean, String> = mutex.withLock {
+        if (!AppLockCrypto.isValidPattern(dots)) {
+            return@withLock false to "Pattern must connect at least 4 dots."
+        }
+        val hash = AppLockCrypto.hashSecret(AppLockCrypto.patternToKey(dots))
+        dataStore.setAppLockPatternHash(hash)
+        appLockPatternHashCached = hash
+        appLockHasPatternCached = true
+        logEvent("SECURITY", "App Lock Pattern updated", System.currentTimeMillis())
+        evaluateLocked(null, null, null)
+        return@withLock true to "Pattern saved."
+    }
+
+    suspend fun setAppLockMethod(method: AppLockMethod): Pair<Boolean, String> = mutex.withLock {
+        if (method == AppLockMethod.BOTH && (!appLockHasPinCached || !appLockHasPatternCached)) {
+            return@withLock false to "Set both a PIN and a Pattern first."
+        }
+        if (method == AppLockMethod.PIN_ONLY && !appLockHasPinCached) {
+            return@withLock false to "Set a PIN first."
+        }
+        if (method == AppLockMethod.PATTERN_ONLY && !appLockHasPatternCached) {
+            return@withLock false to "Set a Pattern first."
+        }
+        dataStore.setAppLockMethod(method.name)
+        appLockMethodCached = method
+        mt5UnlockedForCurrentVisit = false
+        logEvent("SECURITY", "App Lock method set to ${method.label}", System.currentTimeMillis())
+        evaluateLocked(null, null, null)
+        return@withLock true to "Unlock method set to ${method.label}."
+    }
+
+    suspend fun setAppLockEnabled(enabled: Boolean): Pair<Boolean, String> = mutex.withLock {
+        if (enabled && !appLockHasPinCached && !appLockHasPatternCached) {
+            return@withLock false to "Set a PIN or Pattern before enabling App Lock."
+        }
+        if (enabled) {
+            val resolvedMethod = when {
+                appLockHasPinCached && appLockHasPatternCached -> appLockMethodCached
+                appLockHasPinCached -> AppLockMethod.PIN_ONLY
+                else -> AppLockMethod.PATTERN_ONLY
+            }
+            dataStore.setAppLockMethod(resolvedMethod.name)
+            appLockMethodCached = resolvedMethod
+        }
+        dataStore.setAppLockEnabled(enabled)
+        appLockEnabledCached = enabled
+        mt5UnlockedForCurrentVisit = false
+        logEvent("SECURITY", if (enabled) "App Lock enabled" else "App Lock disabled", System.currentTimeMillis())
+        evaluateLocked(null, null, null)
+        return@withLock true to if (enabled) "App Lock enabled." else "App Lock disabled."
+    }
+
+    suspend fun setAppLockMt5Enabled(enabled: Boolean): Pair<Boolean, String> = mutex.withLock {
+        dataStore.setAppLockMt5Enabled(enabled)
+        appLockMt5EnabledCached = enabled
+        mt5UnlockedForCurrentVisit = false
+        logEvent("SECURITY", if (enabled) "MT5/MT4 PIN/Pattern lock enabled" else "MT5/MT4 PIN/Pattern lock disabled", System.currentTimeMillis())
+        evaluateLocked(null, null, null)
+        return@withLock true to if (enabled) "MT5/MT4 lock enabled." else "MT5/MT4 lock disabled."
+    }
+
+    fun lockMt5Now() {
+        mt5UnlockedForCurrentVisit = false
+    }
+
+    /**
+     * Zero-delay, lock-free synchronous hard-lock evaluation called directly from
+     * AccessibilityService.onAccessibilityEvent() before any coroutine, DB read, mutex, or parsing.
+     * Ensures MetaTrader cannot receive even a single tap when the session is closed or locked.
+     */
+    fun evaluateHardLockSync(): OverlayDecision? {
+        if (testingBypassCached || !protectionStartedCached) return null
+        val app = context.applicationContext as? ProtectorApp
+        if (app?.isLicenseInitializedAndActive() != true) return null
+
+        val nowElapsed = SessionClock.elapsedRealtime()
+        val bootCount = SessionClock.getBootCount(context)
+        val nowMs = if (lastTrustedWallMsCached > 0L &&
+            lastTrustedBootCountCached >= 0 &&
+            lastTrustedBootCountCached == bootCount &&
+            nowElapsed >= lastTrustedElapsedMsCached
+        ) {
+            lastTrustedWallMsCached + (nowElapsed - lastTrustedElapsedMsCached)
+        } else {
+            System.currentTimeMillis()
+        }
+
+        if (tamperDetectedCached) {
+            return OverlayDecision(
+                type = OverlayType.TIME_TAMPER_LOCK,
+                title = "The Protector 🔥 — Time Tamper Lock",
+                message = "MT5/MT4 Locked — Manual clock change detected",
+                secondaryText = tamperReasonCached.ifBlank { "Wait for network UTC verification or save Clear Tamper Lock (+24h) in Guard." }
+            )
+        }
+
+        if (sessionLockedCached && nowMs < lockedUntilEpochMsCached) {
+            val rules = activeRulesCached
+            val sessionEval = SessionClock.evaluateSession(nowMs, rules)
+            val label = lockedUntilLabelCached.ifBlank { sessionEval.nextSessionLabel }
+            val remainingSec = ((lockedUntilEpochMsCached - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+            return OverlayDecision(
+                type = OverlayType.SESSION_FULL_LOCK,
+                title = "The Protector 🔥 - MT5/MT4 Locked",
+                message = "Next session: $label",
+                secondaryText = lockReasonCached,
+                countdownRemainingSeconds = remainingSec
+            )
+        }
+
+        val rules = activeRulesCached
+        val sessionEval = SessionClock.evaluateSession(nowMs, rules)
+        if (sessionEval.sessionType == SessionType.CLOSED &&
+            !monitorLockActiveCached &&
+            lastKnownOpenPositionsCached == 0
+        ) {
+            val remainingSec = ((sessionEval.nextSessionEpochMs - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+            return OverlayDecision(
+                type = OverlayType.OUTSIDE_SESSION_LOCK,
+                title = "The Protector 🔥 - MT5/MT4 Locked",
+                message = "Next session ${sessionEval.nextSessionLabel}",
+                secondaryText = "London: ${rules.londonStart}–${rules.londonEnd}  |  NY: ${rules.newYorkStart}–${rules.newYorkEnd} (SAST)",
+                countdownRemainingSeconds = remainingSec
+            )
+        }
+
+        return null
+    }
+
+    /**
+     * Immediately renders a hard lock overlay on the main thread (0ms dispatch delay when called
+     * from AccessibilityService.onAccessibilityEvent) and arms a brief hold so kicking MT5 back
+     * to Home doesn't instantly flash away the countdown explanation.
+     */
+    fun showImmediateHardLockSync(decision: OverlayDecision) {
+        currentOverlayType = decision.type
+        lastHardLockKickElapsedMs = SessionClock.elapsedRealtime()
+        latestSnapshot = latestSnapshot.copy(isMt5Foreground = true)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            overlayController.update(decision)
+        } else {
+            mainHandler.post {
+                overlayController.update(decision)
+            }
+        }
+    }
+
+    fun shouldThrottleBackgroundTickAfterHardLock(): Boolean {
+        val elapsedNow = SessionClock.elapsedRealtime()
+        if (elapsedNow - lastHardLockTickElapsedMs < 500L) return true
+        lastHardLockTickElapsedMs = elapsedNow
+        return false
     }
 
     companion object {
@@ -126,46 +475,60 @@ class ProtectorRepository(private val context: Context) {
         const val TIER1_ALLOW_WINDOW_MS = 30L * 60L * 1000L // 30-minute limited window after 24h
         const val NETWORK_SYNC_INTERVAL_MS = 10L * 60L * 1000L
         private const val SETTINGS_OVERLAY_HOLD_MS = 3_000L
+        private const val HARD_LOCK_OVERLAY_HOLD_MS = 2_000L
         private const val SETTINGS_LOG_DEBOUNCE_MS = 2_000L
     }
 
-    suspend fun initialize() = mutex.withLock {
-        val initialAnchor = dataStore.getAnchor()
-        testingBypassCached = initialAnchor.testingBypassEnabled
-        syncNetworkTimeIfNeededLocked(force = true)
-        val anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
-        val nowElapsed = SessionClock.elapsedRealtime()
-        val bootCount = SessionClock.getBootCount(context)
-        val trustedMs = computeAndRecordClockAnchor(
-            nowWall = System.currentTimeMillis(),
-            nowElapsed = nowElapsed,
-            bootCount = bootCount,
-            anchor = anchor
-        )
-        val todaySast = SessionClock.todayDateSast(trustedMs)
+    suspend fun initialize() {
+        // Evaluate local state & arm volatile caches FIRST (0ms network wait on startup/reboot)
+        mutex.withLock {
+            val anchor = dataStore.getAnchor()
+            testingBypassCached = anchor.testingBypassEnabled
+            val nowElapsed = SessionClock.elapsedRealtime()
+            val bootCount = SessionClock.getBootCount(context)
+            val trustedMs = computeAndRecordClockAnchor(
+                nowWall = System.currentTimeMillis(),
+                nowElapsed = nowElapsed,
+                bootCount = bootCount,
+                anchor = anchor
+            )
+            val todaySast = SessionClock.todayDateSast(trustedMs)
 
-        ensureDefaultActiveRules(todaySast, trustedMs)
-        promoteDueChangesLocked(trustedMs, nowElapsed, bootCount)
+            ensureDefaultActiveRules(todaySast, trustedMs)
+            promoteDueChangesLocked(trustedMs, nowElapsed, bootCount)
 
-        val activeRules = loadActiveRules()
-        val sessionEval = SessionClock.evaluateSession(trustedMs, activeRules)
-        if (dao.getSessionState() == null) {
-            dao.upsertSessionState(DisciplineEngine.defaultSessionState(sessionEval))
+            val activeRules = loadActiveRules()
+            val sessionEval = SessionClock.evaluateSession(trustedMs, activeRules)
+            if (dao.getSessionState() == null) {
+                dao.upsertSessionState(DisciplineEngine.defaultSessionState(sessionEval))
+            }
+
+            evaluateLocked(null, null, null)
         }
-
-        evaluateLocked(null, null, null)
+        // Network UTC sync runs asynchronously OUTSIDE the mutex so it never delays locking MT5
+        scope.launch {
+            if (syncNetworkTimeIfNeeded(force = true)) {
+                mutex.withLock {
+                    evaluateLocked(null, null, null)
+                }
+            }
+        }
     }
 
-    suspend fun tick(mt5ForegroundFromUsageStats: Boolean?) = mutex.withLock {
-        syncNetworkTimeIfNeededLocked(force = false)
-        evaluateLocked(mt5ForegroundFromUsageStats, null, null)
+    suspend fun tick(mt5ForegroundFromUsageStats: Boolean?) {
+        // Run network HTTP check OUTSIDE mutex so lock decisions never stall behind network timeouts
+        syncNetworkTimeIfNeeded(force = false)
+        mutex.withLock {
+            evaluateLocked(mt5ForegroundFromUsageStats, null, null)
+        }
     }
 
-    suspend fun syncNetworkTimeNow(): Boolean = mutex.withLock {
-        val synced = syncNetworkTimeIfNeededLocked(force = true)
-        evaluateLocked(null, null, null)
-        synced
+    suspend fun syncNetworkTimeNow(): Boolean {
+        val synced = syncNetworkTimeIfNeeded(force = true)
+        mutex.withLock {
+            evaluateLocked(null, null, null)
+        }
+        return synced
     }
 
     suspend fun onMt5Snapshot(snapshot: Mt5Snapshot, accessibilityEnabled: Boolean) = mutex.withLock {
@@ -219,9 +582,22 @@ class ProtectorRepository(private val context: Context) {
     }
 
     suspend fun onTradingAppExitedForeground() = mutex.withLock {
+        // Keep the instant hard-lock overlay visible briefly after kicking MT5 back to Home
+        // so the user sees the countdown explanation instead of a blank flash.
+        val elapsedSinceHardKick = SessionClock.elapsedRealtime() - lastHardLockKickElapsedMs
+        if (lastHardLockKickElapsedMs > 0L && elapsedSinceHardKick < HARD_LOCK_OVERLAY_HOLD_MS) {
+            return@withLock
+        }
         if (latestSnapshot.isMt5Foreground) {
             latestSnapshot = latestSnapshot.copy(isMt5Foreground = false)
             evaluateLocked(false, null, null)
+        }
+        // Re-arm MT5/MT4 PIN & Pattern lock when the user leaves MT5/MT4
+        if (mt5UnlockedForCurrentVisit) {
+            val nowElapsed = SessionClock.elapsedRealtime()
+            if (lastMt5UnlockedVisitSeenMs == 0L || nowElapsed - lastMt5UnlockedVisitSeenMs > 2_000L) {
+                mt5UnlockedForCurrentVisit = false
+            }
         }
     }
 
@@ -408,6 +784,9 @@ class ProtectorRepository(private val context: Context) {
 
     // ---- TIER 2 PER-SETTING SAVE / RESTART / CANCEL (next London start after Save) ----
     suspend fun saveTier2Setting(key: Tier2FieldKey, encodedValue: String): Pair<Boolean, String> = mutex.withLock {
+        if (key == Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION) {
+            return@withLock false to "Live accounts are locked to strictly 1 deposit per session."
+        }
         val anchor = dataStore.getAnchor()
         val nowElapsed = SessionClock.elapsedRealtime()
         val bootCount = SessionClock.getBootCount(context)
@@ -794,7 +1173,7 @@ class ProtectorRepository(private val context: Context) {
         )
     }
 
-    private suspend fun syncNetworkTimeIfNeededLocked(force: Boolean): Boolean {
+    private suspend fun syncNetworkTimeIfNeeded(force: Boolean): Boolean {
         val elapsedNow = SessionClock.elapsedRealtime()
         if (!force && lastNetworkSyncAttemptElapsedMs > 0L &&
             elapsedNow - lastNetworkSyncAttemptElapsedMs < NETWORK_SYNC_INTERVAL_MS
@@ -803,34 +1182,42 @@ class ProtectorRepository(private val context: Context) {
         }
         lastNetworkSyncAttemptElapsedMs = elapsedNow
 
+        // HTTP call runs strictly OUTSIDE mutex so lock overlays never wait on network timeouts
         val netResult = NetworkTimeSync.fetchNetworkUtcEpochMs() ?: return false
-        val anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
-        val nowWall = System.currentTimeMillis()
-        val bootCount = SessionClock.getBootCount(context)
+        return mutex.withLock {
+            val anchor = dataStore.getAnchor()
+            testingBypassCached = anchor.testingBypassEnabled
+            val nowWall = System.currentTimeMillis()
+            val bootCount = SessionClock.getBootCount(context)
 
-        val wallSkewMs = kotlin.math.abs(nowWall - netResult.epochMs)
-        val skewed = !anchor.testingBypassEnabled && wallSkewMs > SessionClock.DRIFT_THRESHOLD_MS
-        val tamperDetected = anchor.tamperDetected || skewed
-        val reason = when {
-            skewed -> "Phone clock differs from network UTC by ${wallSkewMs / 1000L}s (${netResult.sourceHost})"
-            else -> anchor.tamperReason
+            val wallSkewMs = kotlin.math.abs(nowWall - netResult.epochMs)
+            val skewed = !anchor.testingBypassEnabled && wallSkewMs > SessionClock.DRIFT_THRESHOLD_MS
+            val tamperDetected = anchor.tamperDetected || skewed
+            val reason = when {
+                skewed -> "Phone clock differs from network UTC by ${wallSkewMs / 1000L}s (${netResult.sourceHost})"
+                else -> anchor.tamperReason
+            }
+
+            if (skewed && !anchor.tamperDetected) {
+                logEvent("TAMPER", "Network UTC check flagged clock jump: $reason", netResult.epochMs)
+            }
+
+            dataStore.saveClockAnchor(
+                wallMs = netResult.epochMs,
+                elapsedMs = SessionClock.elapsedRealtime(),
+                bootCount = bootCount,
+                networkSynced = true,
+                networkSource = netResult.sourceHost,
+                tamperDetected = tamperDetected,
+                tamperReason = reason
+            )
+            tamperDetectedCached = tamperDetected
+            tamperReasonCached = reason
+            lastTrustedWallMsCached = netResult.epochMs
+            lastTrustedElapsedMsCached = SessionClock.elapsedRealtime()
+            lastTrustedBootCountCached = bootCount
+            true
         }
-
-        if (skewed && !anchor.tamperDetected) {
-            logEvent("TAMPER", "Network UTC check flagged clock jump: $reason", netResult.epochMs)
-        }
-
-        dataStore.saveClockAnchor(
-            wallMs = netResult.epochMs,
-            elapsedMs = elapsedNow,
-            bootCount = bootCount,
-            networkSynced = true,
-            networkSource = netResult.sourceHost,
-            tamperDetected = tamperDetected,
-            tamperReason = reason
-        )
-        return true
     }
 
     private suspend fun evaluateLocked(
@@ -971,6 +1358,29 @@ class ProtectorRepository(private val context: Context) {
         }
 
         val licenseActiveNow = (context.applicationContext as? ProtectorApp)?.isLicenseInitializedAndActive() ?: false
+        // Sync App Lock volatile caches from DataStore anchor before overlay decision
+        appLockEnabledCached = anchor.appLockEnabled
+        appLockMt5EnabledCached = anchor.appLockMt5Enabled
+        appLockMethodCached = runCatching { AppLockMethod.valueOf(anchor.appLockMethod) }.getOrDefault(AppLockMethod.BOTH)
+        appLockPinHashCached = anchor.appLockPinHash
+        appLockPatternHashCached = anchor.appLockPatternHash
+        appLockHasPinCached = anchor.appLockPinHash.isNotBlank()
+        appLockHasPatternCached = anchor.appLockPatternHash.isNotBlank()
+        appLockFailedAttemptsCached = anchor.appLockFailedAttempts
+        appLockLockoutUntilMsCached = anchor.appLockLockoutUntilMs
+
+        if (snapshot.isMt5Foreground && mt5UnlockedForCurrentVisit) {
+            lastMt5UnlockedVisitSeenMs = nowElapsed
+        }
+
+        val appLockBlocksMt5Now = snapshot.isMt5Foreground && isAppLockRequiredForMt5() && when (result.overlayDecision.type) {
+            OverlayType.NONE,
+            OverlayType.MODE_PROMPT,
+            OverlayType.COUNTDOWN_BANNER,
+            OverlayType.MONITOR_LOCK_BANNER -> true
+            else -> false
+        }
+
         val overlayToShow = when {
             anchor.testingBypassEnabled -> OverlayDecision(type = OverlayType.NONE)
             !licenseActiveNow -> OverlayDecision(type = OverlayType.NONE)
@@ -996,6 +1406,20 @@ class ProtectorRepository(private val context: Context) {
                     title = "The Protector 🔥 — Time Tamper Lock",
                     message = "MT5/MT4 Locked — Manual clock change detected",
                     secondaryText = anchor.tamperReason.ifBlank { "Wait for network UTC verification or save Clear Tamper Lock (+24h) in Guard." }
+                )
+            }
+
+            anchor.protectionStarted && appLockBlocksMt5Now && (perms.overlayGranted || (!effectiveAccessibility && snapshot.isMt5Foreground)) -> {
+                OverlayDecision(
+                    type = OverlayType.APP_LOCK_MT5,
+                    title = "The Protector 🔥 — Unlock MT5/MT4",
+                    message = when (appLockMethodCached) {
+                        AppLockMethod.BOTH -> "Enter PIN and draw Pattern to unlock"
+                        AppLockMethod.EITHER -> "Enter PIN or draw Pattern to unlock"
+                        AppLockMethod.PIN_ONLY -> "Enter PIN to unlock"
+                        AppLockMethod.PATTERN_ONLY -> "Draw Pattern to unlock"
+                    },
+                    secondaryText = "Unlocks access only — active trading rules still apply."
                 )
             }
 
@@ -1035,6 +1459,20 @@ class ProtectorRepository(private val context: Context) {
             !snapshot.hasAccountData -> UNKNOWN_MT5_TEXT
             else -> "Reading MT5 Trade tab"
         }
+
+        // Refresh volatile caches used by zero-delay synchronous hard-lock checks
+        activeRulesCached = activeRules
+        sessionLockedCached = result.updatedState.isSessionLocked
+        lockedUntilEpochMsCached = result.updatedState.lockedUntilEpochMs
+        lockedUntilLabelCached = result.updatedState.lockedUntilLabel
+        lockReasonCached = result.updatedState.lockReason
+        monitorLockActiveCached = result.updatedState.isMonitorLockActive
+        lastKnownOpenPositionsCached = result.updatedState.lastKnownOpenPositions
+        tamperDetectedCached = anchor.tamperDetected
+        tamperReasonCached = anchor.tamperReason
+        lastTrustedWallMsCached = trustedMs
+        lastTrustedElapsedMsCached = nowElapsed
+        lastTrustedBootCountCached = bootCount
 
         _uiState.value = ProtectorUiState(
             currentSastDate = sessionEval.dateSast,
@@ -1078,6 +1516,15 @@ class ProtectorRepository(private val context: Context) {
             ),
             protectionStarted = anchor.protectionStarted,
             testingBypassEnabled = anchor.testingBypassEnabled,
+            appLock = AppLockState(
+                enabled = anchor.appLockEnabled,
+                lockMt5Enabled = anchor.appLockMt5Enabled,
+                method = appLockMethodCached,
+                hasPin = appLockHasPinCached,
+                hasPattern = appLockHasPatternCached,
+                failedAttempts = appLockFailedAttemptsCached,
+                lockoutUntilEpochMs = appLockLockoutUntilMsCached
+            ),
             lastReadError = readStatus,
             lastTrustedEpochMs = trustedMs
         )
@@ -1365,8 +1812,8 @@ class ProtectorRepository(private val context: Context) {
                     countdownMinutes = 2,
                     londonStart = "08:50",
                     londonEnd = "11:00",
-                    newYorkStart = "14:50",
-                    newYorkEnd = "16:30",
+                    newYorkStart = "14:30",
+                    newYorkEnd = "17:00",
                     setupsPerSession = 1,
                     liveDepositsPerSession = 1,
                     effectiveDateSast = todaySast,
@@ -1399,7 +1846,7 @@ class ProtectorRepository(private val context: Context) {
         Tier2FieldKey.SETUPS_PER_SESSION -> (encoded.toIntOrNull()?.coerceIn(1, 10) ?: 1).toString()
         Tier2FieldKey.PROP_RISK_USD -> "$${String.format("%.2f", encoded.toDoubleOrNull()?.coerceAtLeast(1.0) ?: 20.0)}"
         Tier2FieldKey.COUNTDOWN_MINUTES -> "${encoded.toIntOrNull()?.coerceIn(1, 60) ?: 2} min"
-        Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> (encoded.toIntOrNull()?.coerceIn(1, 10) ?: 1).toString()
+        Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> "1"
         Tier2FieldKey.PROP_FIRM_MODE -> if (encoded.equals("true", ignoreCase = true) || encoded.equals("ON", ignoreCase = true)) "ON" else "OFF"
     }
 
@@ -1434,8 +1881,7 @@ class ProtectorRepository(private val context: Context) {
                 entity.copy(countdownMinutes = v, updatedAtEpochMs = trustedMs)
             }
             Tier2FieldKey.LIVE_DEPOSITS_PER_SESSION -> {
-                val v = item.encodedValue.toIntOrNull()?.coerceIn(1, 10) ?: entity.liveDepositsPerSession
-                entity.copy(liveDepositsPerSession = v, updatedAtEpochMs = trustedMs)
+                entity.copy(liveDepositsPerSession = 1, updatedAtEpochMs = trustedMs)
             }
             Tier2FieldKey.PROP_FIRM_MODE -> {
                 val v = item.encodedValue.equals("true", ignoreCase = true) || item.encodedValue.equals("ON", ignoreCase = true)
@@ -1468,7 +1914,7 @@ class ProtectorRepository(private val context: Context) {
         newYorkStart = newYorkStart,
         newYorkEnd = newYorkEnd,
         setupsPerSession = setupsPerSession,
-        liveDepositsPerSession = liveDepositsPerSession,
+        liveDepositsPerSession = 1,
         ratioFirstPct = ratioFirstPct,
         ratioSecondPct = ratioSecondPct,
         riskDistance = riskDistance,

@@ -4,6 +4,18 @@ export type SessionType = 'LONDON' | 'NEW_YORK' | 'CLOSED';
 
 export type AccountMode = 'NONE' | 'PROP_FIRM' | 'LIVE_ACCOUNT';
 
+export type AppLockMethod = 'BOTH' | 'EITHER' | 'PIN_ONLY' | 'PATTERN_ONLY';
+
+export interface AppLockConfig {
+  enabled: boolean;
+  lockMt5Enabled: boolean;
+  method: AppLockMethod;
+  pinHash: string;
+  patternHash: string;
+  failedAttempts: number;
+  lockoutUntilEpochMs: number;
+}
+
 export type BypassRequestType =
   | 'UNINSTALL'
   | 'DISABLE_ACCESSIBILITY'
@@ -174,5 +186,6 @@ export interface PersistedProtectorState {
   timeTamperReason: string;
   /** Temporary testing bypass: suppresses all Guard logs and lifts all locks/gates while ON. Defaults to false. */
   testingBypassEnabled: boolean;
+  appLock: AppLockConfig;
   events: EventLogEntry[];
 }

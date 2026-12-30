@@ -156,6 +156,24 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
 
+        // 2b. INSTANT HARD-LOCK FAST PATH (0ms delay — no mutex, no DB read, no network wait, no node parsing):
+        // The moment MetaTrader is tapped while the session is closed or locked, cover it on the very
+        // first frame AND kick immediately to Home so zero MT5 buttons can ever be pressed.
+        val instantHardLock = app.repository.evaluateHardLockSync()
+        if (instantHardLock != null) {
+            app.repository.showImmediateHardLockSync(instantHardLock)
+            val wentHome = performGlobalAction(GLOBAL_ACTION_HOME)
+            if (!wentHome) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            if (!app.repository.shouldThrottleBackgroundTickAfterHardLock()) {
+                scope.launch {
+                    app.repository.tick(null)
+                }
+            }
+            return
+        }
+
         // 3. Throttle noisy content changes while keeping window state/split-screen events instantaneous
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             now - lastParseTimeMs < 200L

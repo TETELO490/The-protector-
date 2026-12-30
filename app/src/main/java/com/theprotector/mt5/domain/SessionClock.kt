@@ -147,8 +147,8 @@ object SessionClock {
 
         val londonStart = parseTime(rules.londonStart, LocalTime.of(8, 50))
         val londonEnd = parseTime(rules.londonEnd, LocalTime.of(11, 0))
-        val nyStart = parseTime(rules.newYorkStart, LocalTime.of(14, 50))
-        val nyEnd = parseTime(rules.newYorkEnd, LocalTime.of(16, 30))
+        val nyStart = parseTime(rules.newYorkStart, LocalTime.of(14, 30))
+        val nyEnd = parseTime(rules.newYorkEnd, LocalTime.of(17, 0))
 
         val inLondon = !nowTime.isBefore(londonStart) && nowTime.isBefore(londonEnd)
         val inNy = !nowTime.isBefore(nyStart) && nowTime.isBefore(nyEnd)
@@ -192,7 +192,7 @@ object SessionClock {
         val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trustedEpochMs), sastZone)
         val today = zdt.toLocalDate()
         val londonStart = parseTime(rules.londonStart, LocalTime.of(8, 50))
-        val nyStart = parseTime(rules.newYorkStart, LocalTime.of(14, 50))
+        val nyStart = parseTime(rules.newYorkStart, LocalTime.of(14, 30))
 
         return if (currentSession == SessionType.LONDON) {
             ZonedDateTime.of(today, nyStart, sastZone).toInstant().toEpochMilli() to

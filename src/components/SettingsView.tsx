@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { PendingTier2Item, PersistedProtectorState, Tier2FieldKey } from '../types';
+import { AppLockMethod, PendingTier2Item, PersistedProtectorState, Tier2FieldKey } from '../types';
+import { APP_LOCK_METHOD_LABELS, isValidPattern, isValidPin } from '../utils/appLockCrypto';
 import { formatCountdown, isValidTimeFormat } from '../utils/sastClock';
+import { PatternPad, PinKeypad } from './AppLockOverlay';
 
 interface SettingsViewProps {
   state: PersistedProtectorState;
@@ -14,6 +16,13 @@ interface SettingsViewProps {
     newYorkEnd: string;
   }) => { ok: boolean; message: string };
   onCancelPendingSessionTimes: () => void;
+  onSetAppLockPin: (pin: string) => Promise<{ ok: boolean; message: string }>;
+  onSetAppLockPattern: (dots: number[]) => Promise<{ ok: boolean; message: string }>;
+  onSetAppLockMethod: (method: AppLockMethod) => { ok: boolean; message: string };
+  onSetAppLockEnabled: (enabled: boolean) => { ok: boolean; message: string };
+  onSetAppLockMt5Enabled: (enabled: boolean) => { ok: boolean; message: string };
+  onVerifyAppLockPin: (pin: string) => Promise<{ ok: boolean; message: string }>;
+  onVerifyAppLockPattern: (dots: number[]) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function SettingsView({
@@ -23,6 +32,13 @@ export function SettingsView({
   onCancelPendingTier2Setting,
   onSaveSessionTimes,
   onCancelPendingSessionTimes,
+  onSetAppLockPin,
+  onSetAppLockPattern,
+  onSetAppLockMethod,
+  onSetAppLockEnabled,
+  onSetAppLockMt5Enabled,
+  onVerifyAppLockPin,
+  onVerifyAppLockPattern,
 }: SettingsViewProps) {
   const active = state.activeRules;
   const pending = state.pendingTier2Items;
@@ -43,13 +59,6 @@ export function SettingsView({
   );
   const [countdownMins, setCountdownMins] = useState(
     String(typeof pending.countdownMinutes?.value === 'number' ? pending.countdownMinutes.value : active.countdownMinutes)
-  );
-  const [liveDeposits, setLiveDeposits] = useState(
-    String(
-      typeof pending.liveDepositsPerSession?.value === 'number'
-        ? pending.liveDepositsPerSession.value
-        : active.liveDepositsPerSession
-    )
   );
   const [propFirmMode, setPropFirmMode] = useState(
     typeof pending.propFirmModeEnabled?.value === 'boolean'
@@ -81,16 +90,6 @@ export function SettingsView({
       String(typeof pending.countdownMinutes?.value === 'number' ? pending.countdownMinutes.value : active.countdownMinutes)
     );
   }, [active.countdownMinutes, pending.countdownMinutes]);
-
-  useEffect(() => {
-    setLiveDeposits(
-      String(
-        typeof pending.liveDepositsPerSession?.value === 'number'
-          ? pending.liveDepositsPerSession.value
-          : active.liveDepositsPerSession
-      )
-    );
-  }, [active.liveDepositsPerSession, pending.liveDepositsPerSession]);
 
   useEffect(() => {
     setPropFirmMode(
@@ -220,33 +219,17 @@ export function SettingsView({
             />
           </SettingRowCard>
 
-          <SettingRowCard
-            title="Live Deposits per Session"
-            activeValue={`${active.liveDepositsPerSession}`}
-            pendingItem={pending.liveDepositsPerSession}
-            trustedNowMs={trustedNowMs}
-            feedback={feedbackMap.liveDepositsPerSession}
-            onCancel={() => onCancelPendingTier2Setting('liveDepositsPerSession')}
-            onSave={() => {
-              const val = Number(liveDeposits);
-              if (!Number.isInteger(val) || val < 1 || val > 10) {
-                setFieldFeedback('liveDepositsPerSession', false, 'Live deposits must be between 1 and 10.');
-                return;
-              }
-              const res = onSaveTier2Setting('liveDepositsPerSession', val);
-              setFieldFeedback('liveDepositsPerSession', res.ok, res.message);
-            }}
-          >
-            <input
-              type="number"
-              step="1"
-              min="1"
-              max="10"
-              value={liveDeposits}
-              onChange={(e) => setLiveDeposits(e.target.value)}
-              className="w-full min-h-[42px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-sm font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
-            />
-          </SettingRowCard>
+          <div className="rounded-xl bg-[#0C0E12]/60 border border-[#283040] p-4 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-[#F1F5F9]">Live Deposits per Session</h4>
+              <span className="text-xs font-mono-tabular font-semibold text-[#FFAB40]">
+                1 (Fixed)
+              </span>
+            </div>
+            <p className="text-xs text-[#94A3B8]">
+              Live accounts are strictly limited to 1 deposit per session. A 2nd deposit or top-up in the same session locks MetaTrader until the next session.
+            </p>
+          </div>
 
           <SettingRowCard
             title="Prop Firm Mode"
@@ -352,7 +335,7 @@ export function SettingsView({
                   type="text"
                   value={nyStart}
                   onChange={(e) => setNyStart(e.target.value)}
-                  placeholder="14:50"
+                  placeholder="14:30"
                   className="w-full min-h-[44px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-sm font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
                 />
               </label>
@@ -363,7 +346,7 @@ export function SettingsView({
                   type="text"
                   value={nyEnd}
                   onChange={(e) => setNyEnd(e.target.value)}
-                  placeholder="16:30"
+                  placeholder="17:00"
                   className="w-full min-h-[44px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-sm font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
                 />
               </label>
@@ -401,8 +384,325 @@ export function SettingsView({
             </button>
           </div>
         </section>
+
+        <AppLockSettingsCard
+          state={state}
+          onSetAppLockPin={onSetAppLockPin}
+          onSetAppLockPattern={onSetAppLockPattern}
+          onSetAppLockMethod={onSetAppLockMethod}
+          onSetAppLockEnabled={onSetAppLockEnabled}
+          onSetAppLockMt5Enabled={onSetAppLockMt5Enabled}
+          onVerifyAppLockPin={onVerifyAppLockPin}
+          onVerifyAppLockPattern={onVerifyAppLockPattern}
+        />
       </div>
     </div>
+  );
+}
+
+function AppLockSettingsCard({
+  state,
+  onSetAppLockPin,
+  onSetAppLockPattern,
+  onSetAppLockMethod,
+  onSetAppLockEnabled,
+  onSetAppLockMt5Enabled,
+  onVerifyAppLockPin,
+  onVerifyAppLockPattern,
+}: Pick<
+  SettingsViewProps,
+  | 'state'
+  | 'onSetAppLockPin'
+  | 'onSetAppLockPattern'
+  | 'onSetAppLockMethod'
+  | 'onSetAppLockEnabled'
+  | 'onSetAppLockMt5Enabled'
+  | 'onVerifyAppLockPin'
+  | 'onVerifyAppLockPattern'
+>) {
+  const al = state.appLock;
+  const hasPin = Boolean(al.pinHash);
+  const hasPattern = Boolean(al.patternHash);
+
+  const [pinSetupStep, setPinSetupStep] = useState<0 | 1 | 2>(0);
+  const [pinDraft, setPinDraft] = useState('');
+  const [pinConfirm, setPinConfirm] = useState('');
+  const [patternSetupStep, setPatternSetupStep] = useState<0 | 1 | 2>(0);
+  const [patternDraft, setPatternDraft] = useState<number[]>([]);
+  const [confirmDisableMode, setConfirmDisableMode] = useState<'PIN' | 'PATTERN' | null>(null);
+  const [disablePinInput, setDisablePinInput] = useState('');
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const methods: AppLockMethod[] = ['BOTH', 'EITHER', 'PIN_ONLY', 'PATTERN_ONLY'];
+
+  return (
+    <section className={`rounded-xl bg-[#12161E]/90 border ${al.enabled ? 'border-[#2ECC71]/55' : 'border-[#283040]'} p-5 space-y-4`}>
+      <div className="space-y-1">
+        <h3 className="text-base font-bold text-[#F1F5F9]">App & MT5/MT4 Lock (PIN & Pattern)</h3>
+        <p className={`text-xs font-mono-tabular ${al.enabled ? 'text-[#2ECC71]' : 'text-[#94A3B8]'}`}>
+          Status: {al.enabled ? `ON (${APP_LOCK_METHOD_LABELS[al.method]})` : 'OFF'} | PIN: {hasPin ? 'Set' : 'Not set'} | Pattern: {hasPattern ? 'Set' : 'Not set'}
+        </p>
+        <p className="text-xs text-[#94A3B8]">
+          Protects The Protector app and MetaTrader 5 / MetaTrader 4 with your PIN and Pattern. Unlocking grants access only — active session, drawdown, deposit, and 24h Guard locks still stay enforced.
+        </p>
+      </div>
+
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-4 rounded-lg bg-[#0C0E12]/70 border border-[#283040] px-4 py-3">
+          <span className="text-sm font-semibold text-[#F1F5F9]">Enable App Lock</span>
+          <button
+            type="button"
+            onClick={() => {
+              if (!al.enabled) {
+                const res = onSetAppLockEnabled(true);
+                setFeedback({ ok: res.ok, text: res.message });
+              } else if (hasPin || hasPattern) {
+                setConfirmDisableMode(hasPin ? 'PIN' : 'PATTERN');
+                setDisablePinInput('');
+                setFeedback({ ok: true, text: `Verify your current ${hasPin ? 'PIN' : 'Pattern'} to turn OFF App Lock.` });
+              } else {
+                const res = onSetAppLockEnabled(false);
+                setFeedback({ ok: res.ok, text: res.message });
+              }
+            }}
+            className={`px-4 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              al.enabled ? 'bg-[#2ECC71] text-black' : 'bg-[#1B202B] text-[#CBD5E1] border border-[#283040]'
+            }`}
+          >
+            {al.enabled ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        {confirmDisableMode && (
+          <div className="rounded-lg bg-[#1F1616] border border-[#FF4D4F]/50 p-4 space-y-3">
+            <p className="text-xs font-bold text-[#FF4D4F]">
+              {confirmDisableMode === 'PIN' ? 'Enter current PIN to disable App Lock' : 'Draw current Pattern to disable App Lock'}
+            </p>
+            {confirmDisableMode === 'PIN' ? (
+              <div className="space-y-2">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={disablePinInput}
+                  onChange={(e) => setDisablePinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Current PIN"
+                  className="w-full min-h-[42px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-sm font-mono-tabular text-[#F1F5F9]"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const check = await onVerifyAppLockPin(disablePinInput);
+                      if (check.ok) {
+                        setConfirmDisableMode(null);
+                        setDisablePinInput('');
+                        const off = onSetAppLockEnabled(false);
+                        setFeedback({ ok: off.ok, text: off.message });
+                      } else {
+                        setFeedback({ ok: false, text: check.message });
+                      }
+                    }}
+                    className="flex-1 min-h-[38px] rounded-lg bg-[#B71C1C] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Confirm OFF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDisableMode(null);
+                      setDisablePinInput('');
+                    }}
+                    className="flex-1 min-h-[38px] rounded-lg border border-[#283040] text-[#CBD5E1] text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <PatternPad
+                  onPatternCompleted={async (dots) => {
+                    const check = await onVerifyAppLockPattern(dots);
+                    if (check.ok) {
+                      setConfirmDisableMode(null);
+                      const off = onSetAppLockEnabled(false);
+                      setFeedback({ ok: off.ok, text: off.message });
+                    } else {
+                      setFeedback({ ok: false, text: check.message });
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setConfirmDisableMode(null)}
+                  className="w-full min-h-[36px] rounded-lg border border-[#283040] text-[#CBD5E1] text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-4 rounded-lg bg-[#0C0E12]/70 border border-[#283040] px-4 py-3">
+          <span className="text-sm font-semibold text-[#F1F5F9]">Require Lock on MT5 & MT4</span>
+          <button
+            type="button"
+            onClick={() => {
+              const res = onSetAppLockMt5Enabled(!al.lockMt5Enabled);
+              setFeedback({ ok: res.ok, text: res.message });
+            }}
+            className={`px-4 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              al.lockMt5Enabled ? 'bg-[#FF5722] text-white' : 'bg-[#1B202B] text-[#CBD5E1] border border-[#283040]'
+            }`}
+          >
+            {al.lockMt5Enabled ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          <span className="text-xs font-semibold text-[#94A3B8] block">Unlock Requirement</span>
+          <div className="grid grid-cols-2 gap-2">
+            {methods.map((method) => {
+              const selected = al.method === method;
+              return (
+                <button
+                  key={method}
+                  type="button"
+                  onClick={() => {
+                    const res = onSetAppLockMethod(method);
+                    setFeedback({ ok: res.ok, text: res.message });
+                  }}
+                  className={`min-h-[40px] rounded-lg border px-2 text-xs font-semibold cursor-pointer transition-colors ${
+                    selected
+                      ? 'border-[#FF5722] text-[#FF5722] bg-[#FF5722]/10'
+                      : 'border-[#283040] text-[#CBD5E1] hover:border-[#FF5722]/50'
+                  }`}
+                >
+                  {APP_LOCK_METHOD_LABELS[method]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setPatternSetupStep(0);
+              setPinSetupStep(1);
+              setPinDraft('');
+              setPinConfirm('');
+              setFeedback(null);
+            }}
+            className="min-h-[42px] rounded-lg bg-[#FF5722] text-white text-xs font-bold hover:bg-[#F4511E] transition-colors cursor-pointer"
+          >
+            {hasPin ? 'Change PIN' : 'Set PIN'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPinSetupStep(0);
+              setPatternSetupStep(1);
+              setPatternDraft([]);
+              setFeedback(null);
+            }}
+            className="min-h-[42px] rounded-lg bg-[#FF5722] text-white text-xs font-bold hover:bg-[#F4511E] transition-colors cursor-pointer"
+          >
+            {hasPattern ? 'Change Pattern' : 'Set Pattern'}
+          </button>
+        </div>
+
+        {pinSetupStep > 0 && (
+          <div className="rounded-xl bg-[#0C0E12] border border-[#283040] p-4 space-y-3 max-w-xs mx-auto">
+            <p className="text-xs font-bold text-[#FFAB40] text-center">
+              {pinSetupStep === 1 ? 'Enter new PIN (4–6 digits)' : 'Confirm new PIN'}
+            </p>
+            <PinKeypad
+              pin={pinSetupStep === 1 ? pinDraft : pinConfirm}
+              submitLabel={pinSetupStep === 1 ? 'NEXT' : 'SAVE PIN'}
+              onPinChange={(next) => (pinSetupStep === 1 ? setPinDraft(next) : setPinConfirm(next))}
+              onSubmit={async () => {
+                if (pinSetupStep === 1) {
+                  if (!isValidPin(pinDraft)) {
+                    setFeedback({ ok: false, text: 'PIN must be 4 to 6 digits.' });
+                  } else {
+                    setPinSetupStep(2);
+                    setPinConfirm('');
+                  }
+                } else if (pinDraft !== pinConfirm) {
+                  setFeedback({ ok: false, text: 'PINs do not match. Try again.' });
+                  setPinConfirm('');
+                } else {
+                  const res = await onSetAppLockPin(pinDraft);
+                  setPinSetupStep(0);
+                  setPinDraft('');
+                  setPinConfirm('');
+                  setFeedback({ ok: res.ok, text: res.message });
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setPinSetupStep(0);
+                setPinDraft('');
+                setPinConfirm('');
+              }}
+              className="w-full min-h-[36px] rounded-lg border border-[#283040] text-[#94A3B8] text-xs font-semibold cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {patternSetupStep > 0 && (
+          <div className="rounded-xl bg-[#0C0E12] border border-[#283040] p-4 space-y-3 max-w-xs mx-auto">
+            <p className="text-xs font-bold text-[#FFAB40] text-center">
+              {patternSetupStep === 1 ? 'Draw new Pattern (at least 4 dots)' : 'Draw Pattern again to confirm'}
+            </p>
+            <PatternPad
+              onPatternCompleted={async (dots) => {
+                if (patternSetupStep === 1) {
+                  if (!isValidPattern(dots)) {
+                    setFeedback({ ok: false, text: 'Pattern must connect at least 4 dots.' });
+                  } else {
+                    setPatternDraft(dots);
+                    setPatternSetupStep(2);
+                    setFeedback({ ok: true, text: 'Pattern captured. Draw again to confirm.' });
+                  }
+                } else if (dots.join('-') !== patternDraft.join('-')) {
+                  setFeedback({ ok: false, text: 'Patterns do not match. Draw again.' });
+                } else {
+                  const res = await onSetAppLockPattern(dots);
+                  setPatternSetupStep(0);
+                  setPatternDraft([]);
+                  setFeedback({ ok: res.ok, text: res.message });
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setPatternSetupStep(0);
+                setPatternDraft([]);
+              }}
+              className="w-full min-h-[36px] rounded-lg border border-[#283040] text-[#94A3B8] text-xs font-semibold cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {feedback && (
+          <p className={`text-xs font-semibold ${feedback.ok ? 'text-[#2ECC71]' : 'text-[#FF4D4F]'}`}>
+            {feedback.text}
+          </p>
+        )}
+      </div>
+    </section>
   );
 }
 
