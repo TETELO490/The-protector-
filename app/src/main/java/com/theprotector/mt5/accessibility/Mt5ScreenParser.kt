@@ -1,8 +1,10 @@
 package com.theprotector.mt5.accessibility
 
+import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import com.theprotector.mt5.data.model.Mt5Position
 import com.theprotector.mt5.data.model.Mt5Snapshot
+import com.theprotector.mt5.data.model.TouchHoleRect
 import java.util.Locale
 
 /**
@@ -24,6 +26,14 @@ object Mt5ScreenParser {
     private val tpRegex = Regex("""\bT\s*/\s*P\s*:?\s*([\d\s.,]+)""", RegexOption.IGNORE_CASE)
     private val pureMoneyRegex = Regex("""^[-+]?\d[\d\s,]*\.\d{2}(?:\s*[A-Z]{3})?$""")
     private val currencySymbolRegex = Regex("""^[A-Z]{3,10}(?:[._#][A-Za-z0-9]+)?$""")
+    private val accountNumberTokenRegex = Regex("""(?<![.\d+])(\d{6,12})(?![.\d])""")
+
+    private data class NodeEntry(
+        val text: String,
+        val desc: String,
+        val className: String,
+        val rect: TouchHoleRect
+    )
 
     fun parseRoot(rootNode: AccessibilityNodeInfo?, nowEpochMs: Long): Mt5Snapshot {
         if (rootNode == null) {
@@ -32,9 +42,20 @@ object Mt5ScreenParser {
 
         val tokens = mutableListOf<String>()
         val contentDescs = mutableListOf<String>()
-        collectText(rootNode, tokens, contentDescs, depth = 0)
+        val entries = mutableListOf<NodeEntry>()
+        collectText(rootNode, tokens, contentDescs, entries, depth = 0)
+
+        val rootRect = Rect()
+        rootNode.getBoundsInScreen(rootRect)
+        val screenW = rootRect.width().takeIf { it > 0 } ?: 1080
+        val screenH = rootRect.height().takeIf { it > 0 } ?: 2400
 
         val allLower = (tokens + contentDescs).map { it.lowercase() }
+        val isManageAccountsScreen = detectManageAccountsScreen(allLower)
+        val isDrawerOpen = !isManageAccountsScreen && detectDrawerOpen(allLower)
+        val hamburgerBounds = findHamburgerBounds(entries, screenW, screenH)
+        val manageAccountsBounds = if (isDrawerOpen) findManageAccountsBounds(entries) else null
+        val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens) else null
 
         val isNewOrderScreen = detectNewOrderScreen(allLower)
         val isTradeTab = detectTradeTab(allLower, isNewOrderScreen)
@@ -47,7 +68,17 @@ object Mt5ScreenParser {
                 isChartOrOtherTab = true,
                 rawNodeCount = tokens.size,
                 lastUpdatedEpochMs = nowEpochMs,
-                source = if (isNewOrderScreen) "ACCESSIBILITY_NEW_ORDER" else "ACCESSIBILITY_NON_TRADE_TAB"
+                source = when {
+                    isManageAccountsScreen -> "ACCESSIBILITY_MANAGE_ACCOUNTS"
+                    isDrawerOpen -> "ACCESSIBILITY_DRAWER"
+                    isNewOrderScreen -> "ACCESSIBILITY_NEW_ORDER"
+                    else -> "ACCESSIBILITY_NON_TRADE_TAB"
+                },
+                detectedDrawerOpen = isDrawerOpen,
+                detectedAccountNumber = drawerAccountNumber,
+                detectedManageAccountsScreen = isManageAccountsScreen,
+                hamburgerBounds = hamburgerBounds,
+                manageAccountsBounds = manageAccountsBounds
             )
         }
 
@@ -105,7 +136,12 @@ object Mt5ScreenParser {
             detectedPositionCount = detectedCount,
             rawNodeCount = tokens.size,
             lastUpdatedEpochMs = nowEpochMs,
-            source = "ACCESSIBILITY_TRADE_TAB"
+            source = "ACCESSIBILITY_TRADE_TAB",
+            detectedDrawerOpen = isDrawerOpen,
+            detectedAccountNumber = drawerAccountNumber,
+            detectedManageAccountsScreen = isManageAccountsScreen,
+            hamburgerBounds = hamburgerBounds,
+            manageAccountsBounds = manageAccountsBounds
         )
     }
 
@@ -113,29 +149,154 @@ object Mt5ScreenParser {
         node: AccessibilityNodeInfo,
         tokens: MutableList<String>,
         contentDescs: MutableList<String>,
+        entries: MutableList<NodeEntry>,
         depth: Int
     ) {
         if (depth > 35 || tokens.size > 600) return
 
-        val text = node.text?.toString()?.trim()
-        if (!text.isNullOrEmpty()) {
-            tokens.add(normalizeText(text))
+        val text = node.text?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
+        if (text.isNotEmpty()) {
+            tokens.add(text)
         }
-        val desc = node.contentDescription?.toString()?.trim()
-        if (!desc.isNullOrEmpty()) {
-            contentDescs.add(normalizeText(desc))
+        val desc = node.contentDescription?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
+        if (desc.isNotEmpty()) {
+            contentDescs.add(desc)
+        }
+        val cls = node.className?.toString().orEmpty()
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() > 0 && rect.height() > 0 && (text.isNotEmpty() || desc.isNotEmpty() || cls.endsWith("ImageButton") || cls.endsWith("ImageView"))) {
+            entries.add(
+                NodeEntry(
+                    text = text,
+                    desc = desc,
+                    className = cls,
+                    rect = TouchHoleRect(rect.left, rect.top, rect.right, rect.bottom)
+                )
+            )
         }
 
         val count = node.childCount
         for (i in 0 until count) {
             val child = node.getChild(i) ?: continue
             try {
-                collectText(child, tokens, contentDescs, depth + 1)
+                collectText(child, tokens, contentDescs, entries, depth + 1)
             } finally {
                 @Suppress("DEPRECATION")
                 child.recycle()
             }
         }
+    }
+
+    private fun detectManageAccountsScreen(allLower: List<String>): Boolean {
+        val hasAccountsTitle = allLower.any { it == "accounts" || it == "manage accounts" }
+        if (!hasAccountsTitle) return false
+        val hasDrawerOnlyItems = allLower.any {
+            it == "mailbox" || it == "economic calendar" || it == "journal" || it == "traders community"
+        }
+        val hasSwitcherMarkers = allLower.any {
+            it.contains("add account") ||
+                it.contains("find broker") ||
+                it.contains("login to an existing") ||
+                it.contains("open a demo account") ||
+                it.contains("change password") ||
+                it.contains("certificates") ||
+                it.contains("delete account")
+        }
+        return hasSwitcherMarkers || (!hasDrawerOnlyItems && allLower.any { it == "accounts" })
+    }
+
+    private fun detectDrawerOpen(allLower: List<String>): Boolean {
+        val hasManage = allLower.any { it == "manage accounts" || it.contains("manage accounts") }
+        val hasDrawerItems = allLower.any {
+            it == "mailbox" || it == "journal" || it == "news" || it == "economic calendar" || it == "messages" || it == "settings"
+        }
+        return hasManage && hasDrawerItems
+    }
+
+    private fun findHamburgerBounds(entries: List<NodeEntry>, screenW: Int, screenH: Int): TouchHoleRect? {
+        val maxLeft = screenW / 4
+        val maxTop = screenH / 5
+        val maxSize = (screenW * 0.24f).toInt().coerceAtLeast(160)
+
+        // 1. Prefer explicit contentDescription/text matching drawer/menu button
+        val explicit = entries.firstOrNull { e ->
+            val d = e.desc.lowercase()
+            val t = e.text.lowercase()
+            val matchText = d.contains("open navigation drawer") ||
+                d.contains("navigation drawer") ||
+                d.contains("open drawer") ||
+                d == "menu" ||
+                d == "navigate up" ||
+                t == "☰"
+            matchText &&
+                e.rect.left <= maxLeft &&
+                e.rect.top <= maxTop &&
+                (e.rect.right - e.rect.left) <= maxSize &&
+                (e.rect.bottom - e.rect.top) <= maxSize
+        }
+        if (explicit != null) return explicit.rect
+
+        // 2. Fallback to tight top-left ImageButton in toolbar
+        val toolbarBtn = entries.firstOrNull { e ->
+            e.className.endsWith("ImageButton") &&
+                e.rect.left <= (screenW * 0.08f).toInt() &&
+                e.rect.top <= maxTop &&
+                (e.rect.right - e.rect.left) in 40..maxSize &&
+                (e.rect.bottom - e.rect.top) in 40..maxSize
+        }
+        return toolbarBtn?.rect
+    }
+
+    private fun findManageAccountsBounds(entries: List<NodeEntry>): TouchHoleRect? {
+        val match = entries.firstOrNull { e ->
+            e.text.equals("manage accounts", ignoreCase = true) ||
+                e.desc.equals("manage accounts", ignoreCase = true) ||
+                e.text.lowercase().contains("manage accounts")
+        } ?: return null
+        val r = match.rect
+        // Generous vertical tap band so the full Manage accounts row is clickable, never adjacent rows
+        return TouchHoleRect(
+            left = r.left.coerceAtLeast(0),
+            top = (r.top - 16).coerceAtLeast(0),
+            right = r.right,
+            bottom = r.bottom + 16
+        )
+    }
+
+    /**
+     * Reads the exact MT5 account number shown in the left navigation drawer header (before "Manage accounts").
+     * NEVER guesses: returns null if no clear 6-12 digit account number appears in the drawer header.
+     */
+    private fun extractDrawerAccountNumber(tokens: List<String>): String? {
+        val manageIdx = tokens.indexOfFirst { it.lowercase().contains("manage accounts") }
+        val headerTokens = if (manageIdx > 0) tokens.subList(0, manageIdx) else tokens.take(12)
+
+        // Pass 1: Look for lines like "1049856080 - Broker-Server", "Account: 1049856080", or "Login 1049856080"
+        for (raw in headerTokens) {
+            val lower = raw.lowercase()
+            if (lower.contains("margin") || lower.contains("equity") || lower.contains("balance")) continue
+            val hasAccountContext = lower.contains(" - ") ||
+                lower.contains("account") ||
+                lower.contains("login") ||
+                lower.contains("real") ||
+                lower.contains("demo")
+            if (hasAccountContext) {
+                val match = accountNumberTokenRegex.find(raw)
+                if (match != null) return match.groupValues[1]
+            }
+        }
+
+        // Pass 2: Standalone 6-12 digit token in the drawer header (never money like 10000.00 or +phone)
+        for (raw in headerTokens) {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("+") || trimmed.contains(".")) continue
+            if (Regex("""^\d{6,12}$""").matches(trimmed)) {
+                return trimmed
+            }
+        }
+
+        return null
     }
 
     private fun normalizeText(input: String): String {

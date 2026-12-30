@@ -111,10 +111,17 @@ fun HomeScreen(
             )
         }
 
-        // Active -$20 countdown alert banner
+        val activeRiskUsd = if (state.multiAccountModeEnabled && state.verifiedAccountNumber != null) {
+            state.registeredAccounts.find { it.accountNumber == state.verifiedAccountNumber }?.riskPerSetupUsd
+                ?: state.activeRules.propRiskUsd
+        } else {
+            state.activeRules.propRiskUsd
+        }
+
+        // Active drawdown countdown alert banner
         if (state.countdownActive) {
             AlertBannerCard(
-                title = "⚠️ PnL -$${String.format("%.0f", state.activeRules.propRiskUsd)} - MAKE SURE HARD SL IS PLACED",
+                title = "⚠️ PnL -$${String.format("%.0f", activeRiskUsd)} - MAKE SURE HARD SL IS PLACED",
                 body = "Remaining: ${SessionClock.formatCountdown(state.countdownRemainingSeconds)} (Cannot be cancelled)",
                 color = DangerRed
             )
@@ -218,6 +225,42 @@ fun HomeScreen(
             }
         }
 
+        // Multi-Account Status Card (only shown when enabled)
+        if (state.multiAccountModeEnabled) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = BorderStroke(1.dp, BorderSubtle)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("MULTI-ACCOUNT STATUS", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = state.verifiedAccountNumber?.let { "Verified: $it" } ?: state.multiAccountVerifyState.label,
+                            color = if (state.verifiedAccountNumber != null) SafeGreen else EmberAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    state.registeredAccounts.forEach { acc ->
+                        val riskLbl = acc.riskPerSetupUsd?.let { "$${String.format("%.0f", it)}/setup" }
+                            ?: "$${String.format("%.0f", state.activeRules.propRiskUsd)} def"
+                        InfoRow(
+                            label = if (acc.label.isNotBlank()) "${acc.accountNumber} (${acc.label}) • $riskLbl" else "${acc.accountNumber} • $riskLbl",
+                            value = if (acc.lockedThisSession) "LOCKED" else "ACTIVE",
+                            valueColor = if (acc.lockedThisSession) DangerRed else SafeGreen
+                        )
+                    }
+                }
+            }
+        }
+
         // Real MT5 Snapshot Card (never invents values)
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -246,7 +289,7 @@ fun HomeScreen(
                         "Floating PnL",
                         snapshot.floatingPnlText ?: UNKNOWN_MT5_TEXT,
                         valueColor = when {
-                            (snapshot.floatingPnl ?: 0.0) <= -state.activeRules.propRiskUsd -> DangerRed
+                            (snapshot.floatingPnl ?: 0.0) <= -activeRiskUsd -> DangerRed
                             (snapshot.floatingPnl ?: 0.0) < 0.0 -> EmberAmber
                             (snapshot.floatingPnl ?: 0.0) > 0.0 -> SafeGreen
                             else -> TextPrimary

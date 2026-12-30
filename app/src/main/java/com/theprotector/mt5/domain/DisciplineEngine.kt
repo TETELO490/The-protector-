@@ -57,7 +57,8 @@ object DisciplineEngine {
         snapshot: Mt5Snapshot,
         accessibilityEnabled: Boolean,
         nowElapsedMs: Long,
-        bootCount: Int
+        bootCount: Int,
+        lockImmediatelyOnRiskBreach: Boolean = false
     ): EngineResult {
         val logs = mutableListOf<Pair<String, String>>()
         var state = previous
@@ -290,11 +291,52 @@ object DisciplineEngine {
             state = state.copy(lastKnownOpenPositions = currentPositionsCount)
         }
 
-        // 5. -$20 Drawdown Countdown Rule (STRICT: NEVER cancels once triggered!)
+        // 5. Account / -$20 Risk Limit Rule
         val riskLimit = abs(rules.propRiskUsd)
         val singlePosBreach = snapshot.positions.any { (it.profit ?: 0.0) <= -riskLimit }
         val totalPnlBreach = currentPnl != null && currentPnl <= -riskLimit
-        if (tradeTabConfirmed && !state.isSessionLocked && !state.countdownActive &&
+        val tradeCountDecreasedNow = tradeTabConfirmed && currentPositionsCount != null &&
+            currentPositionsCount < previous.lastKnownOpenPositions
+        val realisedLossBreach = tradeCountDecreasedNow &&
+            prevBalance != null &&
+            currentBalance != null &&
+            (prevBalance - currentBalance) >= riskLimit
+
+        if (lockImmediatelyOnRiskBreach) {
+            if (tradeTabConfirmed && !state.isSessionLocked && (totalPnlBreach || singlePosBreach || realisedLossBreach)) {
+                val triggerAmount = when {
+                    totalPnlBreach -> currentPnl
+                    singlePosBreach -> snapshot.positions.mapNotNull { it.profit }.minOrNull()
+                    else -> -(prevBalance!! - currentBalance!!)
+                }
+                val (untilMs, untilLabel) = if (sessionEval.sessionType == SessionType.CLOSED) {
+                    sessionEval.nextSessionEpochMs to sessionEval.nextSessionLabel
+                } else {
+                    SessionClock.nextSessionFromSpecific(
+                        sessionEval.currentEpochMs,
+                        sessionEval.sessionType,
+                        rules
+                    )
+                }
+                val formattedLimit = String.format(Locale.US, "%.2f", riskLimit)
+                val formattedTrigger = triggerAmount?.let { String.format(Locale.US, "$%.2f", it) } ?: "N/A"
+                state = state.copy(
+                    isSessionLocked = true,
+                    lockedUntilEpochMs = untilMs,
+                    lockedUntilLabel = untilLabel,
+                    lockReason = "Risk per setup reached (-$$formattedLimit | hit $formattedTrigger)",
+                    isMonitorLockActive = false,
+                    countdownActive = false,
+                    countdownEndEpochMs = 0L,
+                    countdownEndElapsedMs = 0L,
+                    countdownTriggerPnl = triggerAmount
+                )
+                triggerAlarm = true
+                logs.add(
+                    "LOCK" to "Account risk limit reached (-$$formattedLimit | hit $formattedTrigger) -> Blocking trading on this account until $untilLabel"
+                )
+            }
+        } else if (tradeTabConfirmed && !state.isSessionLocked && !state.countdownActive &&
             !state.isMonitorLockActive && (totalPnlBreach || singlePosBreach)
         ) {
             val triggerPnl = if (totalPnlBreach) {

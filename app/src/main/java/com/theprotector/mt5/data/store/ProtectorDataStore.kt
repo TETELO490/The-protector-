@@ -12,10 +12,12 @@ import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
 import com.theprotector.mt5.data.model.GuardControlState
 import com.theprotector.mt5.data.model.PendingSessionTimesState
 import com.theprotector.mt5.data.model.PendingTier2Item
+import com.theprotector.mt5.data.model.RegisteredTradingAccount
 import com.theprotector.mt5.data.model.Tier2FieldKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
 import org.json.JSONObject
 
 private val Context.protectorPrefs by preferencesDataStore(name = "the_protector_prefs")
@@ -47,7 +49,10 @@ data class AnchorData(
     val appLockPinHash: String = "",
     val appLockPatternHash: String = "",
     val appLockFailedAttempts: Int = 0,
-    val appLockLockoutUntilMs: Long = 0L
+    val appLockLockoutUntilMs: Long = 0L,
+    val multiAccountModeEnabled: Boolean = false,
+    val registeredAccountsJson: String = "",
+    val multiAccountSessionKey: String = ""
 )
 
 class ProtectorDataStore(private val context: Context) {
@@ -83,6 +88,9 @@ class ProtectorDataStore(private val context: Context) {
         val APP_LOCK_PATTERN_HASH = stringPreferencesKey("app_lock_pattern_hash")
         val APP_LOCK_FAILED_ATTEMPTS = intPreferencesKey("app_lock_failed_attempts")
         val APP_LOCK_LOCKOUT_UNTIL_MS = longPreferencesKey("app_lock_lockout_until_ms")
+        val MULTI_ACCOUNT_ENABLED = booleanPreferencesKey("multi_account_mode_enabled")
+        val REGISTERED_ACCOUNTS_JSON = stringPreferencesKey("multi_account_registered_json")
+        val MULTI_ACCOUNT_SESSION_KEY = stringPreferencesKey("multi_account_session_key")
     }
 
     val anchorFlow: Flow<AnchorData> = context.protectorPrefs.data.map { p ->
@@ -113,7 +121,10 @@ class ProtectorDataStore(private val context: Context) {
             appLockPinHash = p[Keys.APP_LOCK_PIN_HASH] ?: "",
             appLockPatternHash = p[Keys.APP_LOCK_PATTERN_HASH] ?: "",
             appLockFailedAttempts = p[Keys.APP_LOCK_FAILED_ATTEMPTS] ?: 0,
-            appLockLockoutUntilMs = p[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] ?: 0L
+            appLockLockoutUntilMs = p[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] ?: 0L,
+            multiAccountModeEnabled = p[Keys.MULTI_ACCOUNT_ENABLED] ?: false,
+            registeredAccountsJson = p[Keys.REGISTERED_ACCOUNTS_JSON] ?: "",
+            multiAccountSessionKey = p[Keys.MULTI_ACCOUNT_SESSION_KEY] ?: ""
         )
     }
 
@@ -191,6 +202,31 @@ class ProtectorDataStore(private val context: Context) {
         context.protectorPrefs.edit { p ->
             p[Keys.APP_LOCK_FAILED_ATTEMPTS] = failedAttempts
             p[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] = lockoutUntilMs
+        }
+    }
+
+    suspend fun setMultiAccountModeEnabled(enabled: Boolean) {
+        context.protectorPrefs.edit { p ->
+            p[Keys.MULTI_ACCOUNT_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveRegisteredAccounts(accounts: List<RegisteredTradingAccount>, sessionKey: String) {
+        val arr = JSONArray()
+        accounts.forEach { acc ->
+            val obj = JSONObject().apply {
+                put("accountNumber", acc.accountNumber)
+                put("label", acc.label)
+                acc.riskPerSetupUsd?.takeIf { it >= 1.0 }?.let { put("riskPerSetupUsd", it) }
+                put("lockedThisSession", acc.lockedThisSession)
+                put("lockReason", acc.lockReason)
+                put("lockedAtEpochMs", acc.lockedAtEpochMs)
+            }
+            arr.put(obj)
+        }
+        context.protectorPrefs.edit { p ->
+            p[Keys.REGISTERED_ACCOUNTS_JSON] = arr.toString()
+            p[Keys.MULTI_ACCOUNT_SESSION_KEY] = sessionKey
         }
     }
 
@@ -351,6 +387,37 @@ class ProtectorDataStore(private val context: Context) {
                 defaults
             } catch (_: Exception) {
                 defaults
+            }
+        }
+
+        fun parseRegisteredAccounts(json: String): List<RegisteredTradingAccount> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                val out = mutableListOf<RegisteredTradingAccount>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val number = obj.optString("accountNumber", "").trim()
+                    if (number.isEmpty()) continue
+                    val parsedRisk = if (obj.has("riskPerSetupUsd") && !obj.isNull("riskPerSetupUsd")) {
+                        obj.optDouble("riskPerSetupUsd", Double.NaN).takeIf { !it.isNaN() && it >= 1.0 }
+                    } else {
+                        null
+                    }
+                    out.add(
+                        RegisteredTradingAccount(
+                            accountNumber = number,
+                            label = obj.optString("label", ""),
+                            riskPerSetupUsd = parsedRisk,
+                            lockedThisSession = obj.optBoolean("lockedThisSession", false),
+                            lockReason = obj.optString("lockReason", ""),
+                            lockedAtEpochMs = obj.optLong("lockedAtEpochMs", 0L)
+                        )
+                    )
+                }
+                out
+            } catch (_: Exception) {
+                emptyList()
             }
         }
     }

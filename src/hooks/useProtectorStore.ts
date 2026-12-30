@@ -12,6 +12,7 @@ import {
   PendingTier2Item,
   PermissionChecklist,
   PersistedProtectorState,
+  RegisteredTradingAccount,
   RulesConfig,
   Tier2FieldKey,
 } from '../types';
@@ -101,6 +102,9 @@ function createInitialState(nowMs: number): PersistedProtectorState {
       failedAttempts: 0,
       lockoutUntilEpochMs: 0,
     },
+    multiAccountModeEnabled: false,
+    registeredAccounts: [],
+    multiAccountSessionKey: '',
     events: [],
   };
 }
@@ -152,6 +156,22 @@ function loadState(): PersistedProtectorState {
         failedAttempts: parsed.appLock?.failedAttempts ?? 0,
         lockoutUntilEpochMs: parsed.appLock?.lockoutUntilEpochMs ?? 0,
       },
+      multiAccountModeEnabled: parsed.multiAccountModeEnabled ?? false,
+      registeredAccounts: Array.isArray(parsed.registeredAccounts)
+        ? parsed.registeredAccounts
+            .filter(
+              (a): a is RegisteredTradingAccount =>
+                Boolean(a) && typeof a.accountNumber === 'string' && /^\d{6,12}$/.test(a.accountNumber)
+            )
+            .map((a) => ({
+              ...a,
+              riskPerSetupUsd:
+                typeof a.riskPerSetupUsd === 'number' && Number.isFinite(a.riskPerSetupUsd) && a.riskPerSetupUsd >= 1
+                  ? a.riskPerSetupUsd
+                  : null,
+            }))
+        : [],
+      multiAccountSessionKey: parsed.multiAccountSessionKey ?? '',
       events: Array.isArray(parsed.events) ? parsed.events : [],
     };
   } catch {
@@ -563,11 +583,27 @@ export function useProtectorStore() {
   useEffect(() => {
     if (sessionEval.sessionType === 'CLOSED') return;
     if (state.sessionKey && state.sessionKey !== sessionEval.sessionKey) {
-      setState((prev) => ({
-        ...prev,
-        sessionKey: sessionEval.sessionKey,
-        accountMode: prev.activeRules.propFirmModeEnabled ? 'NONE' : 'LIVE_ACCOUNT',
-      }));
+      setState((prev) => {
+        const hadLocked = prev.multiAccountModeEnabled && prev.registeredAccounts.some((a) => a.lockedThisSession);
+        return {
+          ...prev,
+          sessionKey: sessionEval.sessionKey,
+          accountMode: prev.activeRules.propFirmModeEnabled ? 'NONE' : 'LIVE_ACCOUNT',
+          multiAccountSessionKey: prev.multiAccountModeEnabled ? sessionEval.sessionKey : prev.multiAccountSessionKey,
+          registeredAccounts: prev.multiAccountModeEnabled
+            ? prev.registeredAccounts.map((a) => ({ ...a, lockedThisSession: false, lockReason: '', lockedAtEpochMs: 0 }))
+            : prev.registeredAccounts,
+          events: hadLocked
+            ? appendLog(
+                prev.events,
+                'MULTI_ACCOUNT',
+                `Multi-Account session reset (${sessionEval.sessionLabel}): all accounts unlocked`,
+                getMonotonicNow(),
+                prev.testingBypassEnabled
+              )
+            : prev.events,
+        };
+      });
     } else if (!state.activeRules.propFirmModeEnabled && state.accountMode === 'NONE') {
       setState((prev) => ({
         ...prev,
@@ -1275,5 +1311,124 @@ export function useProtectorStore() {
       const left = Math.max(1, MAX_FAILED_ATTEMPTS - nextAttempts);
       return { ok: false, message: `Incorrect Pattern (${left} attempts left before cooldown).` };
     }, [state.appLock]),
+    setMultiAccountModeEnabled: useCallback((enabled: boolean): { ok: boolean; message: string } => {
+      if (sessionEval.sessionType !== 'CLOSED') {
+        return { ok: false, message: 'Multi-Account settings can only be changed when no session is active.' };
+      }
+      if (state.registeredAccounts.some((a) => a.lockedThisSession)) {
+        return { ok: false, message: 'Cannot change Multi-Account settings while an account is locked.' };
+      }
+      if (enabled && state.registeredAccounts.length < 2) {
+        return { ok: false, message: 'Register at least 2 account numbers before enabling Multi-Account Mode.' };
+      }
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        multiAccountModeEnabled: enabled,
+        events: appendLog(
+          prev.events,
+          'MULTI_ACCOUNT',
+          enabled
+            ? `Multi-Account Mode turned ON (${prev.registeredAccounts.length} registered accounts)`
+            : 'Multi-Account Mode turned OFF (single-account mode restored)',
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: enabled ? 'Multi-Account Mode enabled.' : 'Multi-Account Mode disabled.' };
+    }, [sessionEval.sessionType, state.registeredAccounts, getMonotonicNow]),
+    addRegisteredAccount: useCallback((rawAccountNumber: string, rawLabel = '', rawRiskPerSetupUsd: number | null = null): { ok: boolean; message: string } => {
+      if (sessionEval.sessionType !== 'CLOSED') {
+        return { ok: false, message: 'New accounts can only be registered when no session is active.' };
+      }
+      if (state.registeredAccounts.some((a) => a.lockedThisSession)) {
+        return { ok: false, message: 'Cannot register accounts while an account is locked.' };
+      }
+      const clean = rawAccountNumber.replace(/\D/g, '').trim();
+      if (!/^\d{6,12}$/.test(clean)) {
+        return { ok: false, message: 'Enter a valid full account number (6–12 digits, e.g. 1049856080).' };
+      }
+      if (state.registeredAccounts.some((a) => a.accountNumber === clean)) {
+        return { ok: false, message: `Account ${clean} is already registered.` };
+      }
+      if (rawRiskPerSetupUsd !== null && (!Number.isFinite(rawRiskPerSetupUsd) || rawRiskPerSetupUsd < 1)) {
+        return { ok: false, message: 'Risk per setup must be at least $1 (or leave blank for default).' };
+      }
+      const label = rawLabel.trim().slice(0, 24);
+      const riskVal = rawRiskPerSetupUsd !== null ? rawRiskPerSetupUsd : null;
+      const riskNote = riskVal !== null ? ` | Risk/setup: $${riskVal.toFixed(2)}` : '';
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        registeredAccounts: [
+          ...prev.registeredAccounts,
+          { accountNumber: clean, label, riskPerSetupUsd: riskVal, lockedThisSession: false, lockReason: '', lockedAtEpochMs: 0 },
+        ],
+        events: appendLog(
+          prev.events,
+          'MULTI_ACCOUNT',
+          `Registered account ${clean}${label ? ` (${label})` : ''}${riskNote}`,
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: `Registered account ${clean}${riskNote}.` };
+    }, [sessionEval.sessionType, state.registeredAccounts, getMonotonicNow]),
+    updateRegisteredAccountRisk: useCallback((accountNumber: string, rawRiskPerSetupUsd: number | null): { ok: boolean; message: string } => {
+      if (sessionEval.sessionType !== 'CLOSED') {
+        return { ok: false, message: 'Account risk can only be changed when no session is active.' };
+      }
+      if (state.registeredAccounts.some((a) => a.lockedThisSession)) {
+        return { ok: false, message: 'Cannot change account risk while an account is locked.' };
+      }
+      if (!state.registeredAccounts.some((a) => a.accountNumber === accountNumber)) {
+        return { ok: false, message: 'Account not found.' };
+      }
+      if (rawRiskPerSetupUsd !== null && (!Number.isFinite(rawRiskPerSetupUsd) || rawRiskPerSetupUsd < 1)) {
+        return { ok: false, message: 'Risk per setup must be at least $1 (or leave blank for default).' };
+      }
+      const riskLabel = rawRiskPerSetupUsd !== null
+        ? `$${rawRiskPerSetupUsd.toFixed(2)}`
+        : `Default ($${state.activeRules.propRiskUsd.toFixed(2)})`;
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        registeredAccounts: prev.registeredAccounts.map((a) =>
+          a.accountNumber === accountNumber ? { ...a, riskPerSetupUsd: rawRiskPerSetupUsd } : a
+        ),
+        events: appendLog(
+          prev.events,
+          'MULTI_ACCOUNT',
+          `Account ${accountNumber} risk per setup set to ${riskLabel}`,
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: `Account ${accountNumber} risk per setup saved: ${riskLabel}.` };
+    }, [sessionEval.sessionType, state.registeredAccounts, state.activeRules.propRiskUsd, getMonotonicNow]),
+    removeRegisteredAccount: useCallback((accountNumber: string): { ok: boolean; message: string } => {
+      if (sessionEval.sessionType !== 'CLOSED') {
+        return { ok: false, message: 'Accounts can only be removed when no session is active.' };
+      }
+      if (state.registeredAccounts.some((a) => a.lockedThisSession)) {
+        return { ok: false, message: 'Cannot remove accounts while an account is locked.' };
+      }
+      if (state.multiAccountModeEnabled && state.registeredAccounts.length <= 2) {
+        return { ok: false, message: 'Keep at least 2 accounts while Multi-Account Mode is ON (or turn it OFF first).' };
+      }
+      const now = getMonotonicNow();
+      setState((prev) => ({
+        ...prev,
+        registeredAccounts: prev.registeredAccounts.filter((a) => a.accountNumber !== accountNumber),
+        events: appendLog(
+          prev.events,
+          'MULTI_ACCOUNT',
+          `Removed registered account ${accountNumber}`,
+          now,
+          prev.testingBypassEnabled
+        ),
+      }));
+      return { ok: true, message: `Removed account ${accountNumber}.` };
+    }, [sessionEval.sessionType, state.registeredAccounts, state.multiAccountModeEnabled, getMonotonicNow]),
   };
 }

@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -28,8 +29,11 @@ import com.theprotector.mt5.R
 import com.theprotector.mt5.accessibility.ProtectorAccessibilityService
 import com.theprotector.mt5.data.model.AccountMode
 import com.theprotector.mt5.data.model.AppLockMethod
+import com.theprotector.mt5.data.model.MultiAccountOverlaySpec
+import com.theprotector.mt5.data.model.MultiAccountVerifyState
 import com.theprotector.mt5.data.model.OverlayDecision
 import com.theprotector.mt5.data.model.OverlayType
+import com.theprotector.mt5.data.model.TouchHoleRect
 import com.theprotector.mt5.domain.SessionClock
 import com.theprotector.mt5.security.AppLockCrypto
 import kotlin.math.hypot
@@ -91,6 +95,8 @@ class OverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentView: View? = null
     private var currentType: OverlayType = OverlayType.NONE
+    private val multiHoleViews = mutableListOf<View>()
+    private var lastMultiHoleKey: String = ""
     private var countdownTimerView: TextView? = null
     private var bannerTitleView: TextView? = null
     private var bannerMessageView: TextView? = null
@@ -136,6 +142,10 @@ class OverlayController(
 
             OverlayType.APP_LOCK_MT5 -> buildAppLockMt5Overlay(decision) to fullScreenParams()
 
+            OverlayType.MULTI_ACCOUNT_VERIFY,
+            OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH,
+            OverlayType.MULTI_ACCOUNT_UNREGISTERED -> buildFullLockOverlay(decision) to fullScreenParams()
+
             OverlayType.NONE -> return
         }
 
@@ -150,12 +160,234 @@ class OverlayController(
         }
     }
 
-    fun removeOverlay() {
-        val view = currentView ?: return
-        try {
-            windowManager.removeView(view)
-        } catch (_: Exception) {
+    /**
+     * Renders tiled touch-blocking overlay windows covering 100% of MT5 EXCEPT exact hole(s):
+     * - VERIFY: ONLY the top-left ☰ hamburger button is clickable.
+     * - LOCKED / UNREGISTERED (drawer open): ONLY ☰ and the "Manage accounts" row are clickable.
+     * Every other pixel on screen (+, pencil, chart, bottom nav, trading buttons) is strictly blocked.
+     */
+    fun updateMultiAccountOverlay(decision: OverlayDecision, spec: MultiAccountOverlaySpec) {
+        if (!Settings.canDrawOverlays(context)) {
+            removeOverlay()
+            return
         }
+
+        val (screenW, screenH) = getRealScreenSize()
+        val statusBarH = getStatusBarHeightPx()
+
+        // Clamp hamburger hole tightly to top-left button area — NEVER the whole top bar
+        val defaultBtnW = dp(56)
+        val defaultBtnH = dp(56)
+        val h1 = spec.hamburgerHole?.takeIf { it.isValid }?.let { raw ->
+            val left = raw.left.coerceIn(0, dp(24))
+            val top = raw.top.coerceIn(0, (statusBarH + dp(24)).coerceAtLeast(dp(48)))
+            val right = raw.right.coerceIn(left + dp(40), (left + dp(72)).coerceAtMost(screenW / 4))
+            val bottom = raw.bottom.coerceIn(top + dp(40), (top + dp(72)).coerceAtMost(screenH / 5))
+            TouchHoleRect(left, top, right, bottom)
+        } ?: TouchHoleRect(0, statusBarH, defaultBtnW, statusBarH + defaultBtnH)
+
+        val allowManageHole = spec.state == MultiAccountVerifyState.LOCKED ||
+            spec.state == MultiAccountVerifyState.UNREGISTERED
+        val h2 = if (allowManageHole) {
+            spec.manageAccountsHole?.takeIf { it.isValid }?.let { raw ->
+                val top = raw.top.coerceIn(h1.bottom + dp(8), screenH - dp(40))
+                val bottom = raw.bottom.coerceIn(top + dp(36), (top + dp(72)).coerceAtMost(screenH))
+                val left = raw.left.coerceIn(0, screenW / 2)
+                val right = raw.right.coerceIn(left + dp(120), (screenW * 0.85f).toInt())
+                TouchHoleRect(left, top, right, bottom)
+            }
+        } else {
+            null
+        }
+
+        val renderKey = "${decision.type}|${spec.state}|${spec.accountNumber}|${spec.message}|${h1.left},${h1.top},${h1.right},${h1.bottom}|${h2?.left},${h2?.top},${h2?.right},${h2?.bottom}"
+        if (multiHoleViews.isNotEmpty() && lastMultiHoleKey == renderKey) {
+            bannerTitleView?.text = decision.title
+            bannerMessageView?.text = decision.message
+            bannerSecondaryView?.text = decision.secondaryText
+            return
+        }
+
+        removeOverlay()
+
+        val tintColor = Color.parseColor("#D9050608")
+        val holeBorderColor = if (spec.state == MultiAccountVerifyState.VERIFY) {
+            Color.parseColor("#FFAB40")
+        } else {
+            Color.parseColor("#FF5252")
+        }
+
+        fun addBlockerRect(left: Int, top: Int, right: Int, bottom: Int, content: View? = null) {
+            val w = right - left
+            val h = bottom - top
+            if (w <= 0 || h <= 0) return
+            val panel = FrameLayout(context).apply {
+                setBackgroundColor(tintColor)
+                isClickable = true
+                setOnTouchListener { _, _ -> true }
+            }
+            if (content != null) {
+                panel.addView(
+                    content,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            val params = blockerRectParams(left, top, w, h)
+            try {
+                windowManager.addView(panel, params)
+                multiHoleViews.add(panel)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun buildInstructionCard(compact: Boolean): View {
+            val wrap = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (compact) Gravity.TOP or Gravity.CENTER_HORIZONTAL else Gravity.CENTER
+                setPadding(dp(20), dp(18), dp(20), dp(24))
+            }
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(18), dp(16), dp(18), dp(16))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F512161E"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), holeBorderColor)
+                }
+            }
+            val badge = TextView(context).apply {
+                text = when (spec.state) {
+                    MultiAccountVerifyState.LOCKED -> "ACCOUNT LOCKED"
+                    MultiAccountVerifyState.UNREGISTERED -> "UNREGISTERED ACCOUNT"
+                    else -> "MULTI-ACCOUNT VERIFY"
+                }
+                setTextColor(holeBorderColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }
+            val title = TextView(context).apply {
+                text = decision.title.ifBlank { "The Protector 🔥" }
+                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 16f else 19f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(0, dp(4), 0, dp(6))
+            }.also { bannerTitleView = it }
+
+            val msg = TextView(context).apply {
+                text = decision.message.ifBlank { spec.message }
+                setTextColor(Color.parseColor("#E5E9F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13f else 15f)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(6))
+            }.also { bannerMessageView = it }
+
+            val sec = TextView(context).apply {
+                text = decision.secondaryText.ifBlank {
+                    if (h2 != null) "Only ☰ and Manage accounts are unlocked." else "Only the top-left ☰ button is unlocked."
+                }
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(12))
+            }.also { bannerSecondaryView = it }
+
+            val exitBtn = styledButton("EXIT TO HOME SCREEN", "#1B202B", "#E5E9F0") {
+                exitToHomeWithoutRevealingTradingApp()
+            }
+
+            card.addView(badge)
+            card.addView(title)
+            card.addView(msg)
+            card.addView(sec)
+            card.addView(exitBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
+            wrap.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            return wrap
+        }
+
+        // Top strip above ☰
+        addBlockerRect(0, 0, screenW, h1.top)
+        // Left strip next to ☰ (if offset)
+        addBlockerRect(0, h1.top, h1.left, h1.bottom)
+        // Right strip blocking +, pencil/edit, title, right toolbar icons
+        addBlockerRect(h1.right, h1.top, screenW, h1.bottom)
+
+        if (h2 == null) {
+            // 1-hole mode: entire screen below ☰ row blocked (chart, prices, positions, bottom nav, trading buttons)
+            addBlockerRect(0, h1.bottom, screenW, screenH, buildInstructionCard(compact = false))
+        } else {
+            // 2-hole mode: block between ☰ and Manage accounts, beside Manage accounts, and everything below Manage accounts
+            val midSpace = h2.top - h1.bottom
+            val placeAbove = midSpace > (screenH - h2.bottom) && midSpace >= dp(240)
+            addBlockerRect(0, h1.bottom, screenW, h2.top, if (placeAbove) buildInstructionCard(compact = true) else null)
+            addBlockerRect(0, h2.top, h2.left, h2.bottom)
+            addBlockerRect(h2.right, h2.top, screenW, h2.bottom)
+            addBlockerRect(0, h2.bottom, screenW, screenH, if (!placeAbove) buildInstructionCard(compact = true) else null)
+        }
+
+        currentType = decision.type
+        lastMultiHoleKey = renderKey
+    }
+
+    private fun blockerRectParams(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            widthPx,
+            heightPx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = xPx
+            y = yPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = context.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun getStatusBarHeightPx(): Int {
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(28)
+    }
+
+    fun removeOverlay() {
+        val view = currentView
+        if (view != null) {
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+        if (multiHoleViews.isNotEmpty()) {
+            for (v in multiHoleViews) {
+                try {
+                    windowManager.removeView(v)
+                } catch (_: Exception) {
+                }
+            }
+            multiHoleViews.clear()
+        }
+        lastMultiHoleKey = ""
         currentView = null
         currentType = OverlayType.NONE
         countdownTimerView = null

@@ -191,6 +191,11 @@ export default function App() {
             onSetAppLockMt5Enabled={store.setAppLockMt5Enabled}
             onVerifyAppLockPin={store.verifyAppLockPin}
             onVerifyAppLockPattern={store.verifyAppLockPattern}
+            sessionActive={store.sessionEval.sessionType !== 'CLOSED'}
+            onSetMultiAccountModeEnabled={store.setMultiAccountModeEnabled}
+            onAddRegisteredAccount={store.addRegisteredAccount}
+            onUpdateRegisteredAccountRisk={store.updateRegisteredAccountRisk}
+            onRemoveRegisteredAccount={store.removeRegisteredAccount}
           />
         )}
 

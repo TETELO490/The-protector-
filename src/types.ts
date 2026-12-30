@@ -16,6 +16,15 @@ export interface AppLockConfig {
   lockoutUntilEpochMs: number;
 }
 
+export interface RegisteredTradingAccount {
+  accountNumber: string;
+  label: string;
+  riskPerSetupUsd: number | null;
+  lockedThisSession: boolean;
+  lockReason: string;
+  lockedAtEpochMs: number;
+}
+
 export type BypassRequestType =
   | 'UNINSTALL'
   | 'DISABLE_ACCESSIBILITY'
@@ -162,7 +171,8 @@ export interface EventLogEntry {
     | 'TAMPER'
     | 'TIER 1'
     | 'TIER 2'
-    | 'FOMO';
+    | 'FOMO'
+    | 'MULTI_ACCOUNT';
   message: string;
 }
 
@@ -187,5 +197,8 @@ export interface PersistedProtectorState {
   /** Temporary testing bypass: suppresses all Guard logs and lifts all locks/gates while ON. Defaults to false. */
   testingBypassEnabled: boolean;
   appLock: AppLockConfig;
+  multiAccountModeEnabled: boolean;
+  registeredAccounts: RegisteredTradingAccount[];
+  multiAccountSessionKey: string;
   events: EventLogEntry[];
 }

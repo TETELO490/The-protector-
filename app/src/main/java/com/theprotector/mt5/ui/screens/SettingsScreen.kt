@@ -21,6 +21,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -40,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import com.theprotector.mt5.data.model.AppLockMethod
 import com.theprotector.mt5.data.model.PendingTier2Item
 import com.theprotector.mt5.data.model.ProtectorUiState
+import com.theprotector.mt5.data.model.SessionType
 import com.theprotector.mt5.data.model.Tier2FieldKey
 import com.theprotector.mt5.domain.SessionClock
 import com.theprotector.mt5.security.AppLockCrypto
@@ -65,7 +67,11 @@ fun SettingsScreen(
     onSetAppLockEnabled: (Boolean, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
     onSetAppLockMt5Enabled: (Boolean, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
     onVerifyCurrentPin: (String) -> Pair<Boolean, String> = { false to "Not available" },
-    onVerifyCurrentPattern: (List<Int>) -> Pair<Boolean, String> = { false to "Not available" }
+    onVerifyCurrentPattern: (List<Int>) -> Pair<Boolean, String> = { false to "Not available" },
+    onSetMultiAccountModeEnabled: (Boolean, (Boolean, String) -> Unit) -> Unit = { _, _ -> },
+    onAddRegisteredAccount: (String, String, Double?, (Boolean, String) -> Unit) -> Unit = { _, _, _, _ -> },
+    onUpdateRegisteredAccountRisk: (String, Double?, (Boolean, String) -> Unit) -> Unit = { _, _, _ -> },
+    onRemoveRegisteredAccount: (String, (Boolean, String) -> Unit) -> Unit = { _, _ -> }
 ) {
     val active = state.activeRules
     val pending = state.pendingTier2Items
@@ -347,6 +353,16 @@ fun SettingsScreen(
         }
         Spacer(modifier = Modifier.height(6.dp))
 
+        MultiAccountSettingsCard(
+            state = state,
+            onSetMultiAccountModeEnabled = onSetMultiAccountModeEnabled,
+            onAddRegisteredAccount = onAddRegisteredAccount,
+            onUpdateRegisteredAccountRisk = onUpdateRegisteredAccountRisk,
+            onRemoveRegisteredAccount = onRemoveRegisteredAccount
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+
         AppLockSettingsCard(
             state = state,
             onSetAppLockPin = onSetAppLockPin,
@@ -359,6 +375,274 @@ fun SettingsScreen(
         )
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun MultiAccountSettingsCard(
+    state: ProtectorUiState,
+    onSetMultiAccountModeEnabled: (Boolean, (Boolean, String) -> Unit) -> Unit,
+    onAddRegisteredAccount: (String, String, Double?, (Boolean, String) -> Unit) -> Unit,
+    onUpdateRegisteredAccountRisk: (String, Double?, (Boolean, String) -> Unit) -> Unit,
+    onRemoveRegisteredAccount: (String, (Boolean, String) -> Unit) -> Unit
+) {
+    val anyLocked = state.registeredAccounts.any { it.lockedThisSession }
+    val sessionActive = state.currentSession != SessionType.CLOSED
+    val canEdit = !sessionActive && !anyLocked && state.mt5Snapshot.detectedPositionCount.let { it == null || it == 0 }
+    val defaultRisk = state.activeRules.propRiskUsd
+
+    var accountNumDraft by remember { mutableStateOf("") }
+    var accountLabelDraft by remember { mutableStateOf("") }
+    var accountRiskDraft by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = BorderStroke(1.dp, if (state.multiAccountModeEnabled) SafeGreen.copy(alpha = 0.55f) else BorderSubtle)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Multi-Account Mode",
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (state.multiAccountModeEnabled) {
+                            "ON — ${state.registeredAccounts.size} accounts | Per-account risk & locks"
+                        } else {
+                            "OFF — Standard single-account locking"
+                        },
+                        color = if (state.multiAccountModeEnabled) SafeGreen else TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = state.multiAccountModeEnabled,
+                    enabled = canEdit,
+                    onCheckedChange = { enabled ->
+                        onSetMultiAccountModeEnabled(enabled) { ok, msg -> feedback = ok to msg }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = SafeGreen
+                    )
+                )
+            }
+
+            Text(
+                text = "When ON, MT5 requires tapping ☰ to verify the active account number before trading. Each account has its own risk per setup ($); blank uses the default ($${String.format("%.2f", defaultRisk)}). As soon as that account hits its risk limit, trading on that account is immediately blocked for the session. Full MT5 block triggers only when all registered accounts are locked.",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            if (!canEdit) {
+                Text(
+                    text = when {
+                        sessionActive -> "Editing locked while ${state.currentSession.label} session is active."
+                        anyLocked -> "Editing locked while an account is locked for this session."
+                        else -> "Close open trades before changing Multi-Account settings."
+                    },
+                    color = EmberAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (state.registeredAccounts.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.registeredAccounts.forEach { acc ->
+                        val isVerified = state.verifiedAccountNumber == acc.accountNumber
+                        var riskEditText by remember(acc.accountNumber, acc.riskPerSetupUsd) {
+                            mutableStateOf(
+                                acc.riskPerSetupUsd?.let { String.format("%.2f", it).removeSuffix(".00") }.orEmpty()
+                            )
+                        }
+                        val activeRiskLabel = acc.riskPerSetupUsd?.let {
+                            "$${String.format("%.2f", it)} / setup"
+                        } ?: "Default ($${String.format("%.2f", defaultRisk)})"
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0C0E12), RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = acc.accountNumber + if (isVerified) "  • VERIFIED" else "",
+                                        color = if (acc.lockedThisSession) DangerRed else TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    if (acc.label.isNotBlank()) {
+                                        Text(acc.label, color = TextSecondary, fontSize = 10.sp)
+                                    }
+                                    Text(
+                                        text = "Risk per setup: $activeRiskLabel",
+                                        color = EmberAmber,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    if (acc.lockedThisSession && acc.lockReason.isNotBlank()) {
+                                        Text(acc.lockReason, color = DangerRed, fontSize = 10.sp)
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (acc.lockedThisSession) DangerRed.copy(alpha = 0.2f) else SafeGreen.copy(alpha = 0.2f)
+                                    ) {
+                                        Text(
+                                            text = if (acc.lockedThisSession) "LOCKED" else "ACTIVE",
+                                            color = if (acc.lockedThisSession) DangerRed else SafeGreen,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    if (canEdit) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                onRemoveRegisteredAccount(acc.accountNumber) { ok, msg -> feedback = ok to msg }
+                                            },
+                                            shape = RoundedCornerShape(6.dp),
+                                            border = BorderStroke(1.dp, BorderSubtle),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Text("Remove", color = TextSecondary, fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (canEdit) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RuleField(
+                                        label = "Risk / Setup ($)",
+                                        value = riskEditText,
+                                        onChange = { riskEditText = it },
+                                        keyboardType = KeyboardType.Decimal,
+                                        enabled = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val t = riskEditText.trim()
+                                            val parsed = if (t.isEmpty()) null else t.toDoubleOrNull()
+                                            if (t.isNotEmpty() && (parsed == null || parsed < 1.0)) {
+                                                feedback = false to "Risk per setup for ${acc.accountNumber} must be at least $1."
+                                            } else {
+                                                onUpdateRegisteredAccountRisk(acc.accountNumber, parsed) { ok, msg ->
+                                                    feedback = ok to msg
+                                                }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = FlameOrange),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Text("SAVE RISK", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = "No accounts registered yet. Add at least 2 full account numbers (e.g. 1049856080).",
+                    color = EmberAmber,
+                    fontSize = 11.sp
+                )
+            }
+
+            if (canEdit) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    RuleField(
+                        label = "Account Number",
+                        value = accountNumDraft,
+                        onChange = { accountNumDraft = it.filter { ch -> ch.isDigit() }.take(12) },
+                        keyboardType = KeyboardType.Number,
+                        enabled = canEdit,
+                        modifier = Modifier.weight(1.25f)
+                    )
+                    RuleField(
+                        label = "Label (optional)",
+                        value = accountLabelDraft,
+                        onChange = { accountLabelDraft = it.take(24) },
+                        keyboardType = KeyboardType.Text,
+                        enabled = canEdit,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                RuleField(
+                    label = "Risk / Setup ($) — blank = default ($${String.format("%.2f", defaultRisk)})",
+                    value = accountRiskDraft,
+                    onChange = { accountRiskDraft = it },
+                    keyboardType = KeyboardType.Decimal,
+                    enabled = canEdit,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        val t = accountRiskDraft.trim()
+                        val parsedRisk = if (t.isEmpty()) null else t.toDoubleOrNull()
+                        if (t.isNotEmpty() && (parsedRisk == null || parsedRisk < 1.0)) {
+                            feedback = false to "Risk per setup must be at least $1 (or leave blank for default)."
+                        } else {
+                            onAddRegisteredAccount(accountNumDraft, accountLabelDraft, parsedRisk) { ok, msg ->
+                                feedback = ok to msg
+                                if (ok) {
+                                    accountNumDraft = ""
+                                    accountLabelDraft = ""
+                                    accountRiskDraft = ""
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameOrange)
+                ) {
+                    Text("REGISTER ACCOUNT", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            feedback?.let { (ok, msg) ->
+                Text(
+                    text = msg,
+                    color = if (ok) SafeGreen else DangerRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 

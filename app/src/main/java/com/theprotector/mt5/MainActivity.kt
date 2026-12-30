@@ -434,7 +434,31 @@ fun ProtectorRootUi(
                                 }
                             },
                             onVerifyCurrentPin = { pin -> app.repository.verifyAppLockPinSync(pin) },
-                            onVerifyCurrentPattern = { dots -> app.repository.verifyAppLockPatternSync(dots) }
+                            onVerifyCurrentPattern = { dots -> app.repository.verifyAppLockPatternSync(dots) },
+                            onSetMultiAccountModeEnabled = { enabled, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.setMultiAccountModeEnabled(enabled)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onAddRegisteredAccount = { num, label, riskUsd, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.addRegisteredAccount(num, label, riskUsd)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onUpdateRegisteredAccountRisk = { num, riskUsd, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.updateRegisteredAccountRisk(num, riskUsd)
+                                    cb(ok, msg)
+                                }
+                            },
+                            onRemoveRegisteredAccount = { num, cb ->
+                                scope.launch {
+                                    val (ok, msg) = app.repository.removeRegisteredAccount(num)
+                                    cb(ok, msg)
+                                }
+                            }
                         )
                         AppTab.PROTECTION -> ProtectionScreen(
                             state = state,

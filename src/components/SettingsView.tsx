@@ -23,6 +23,11 @@ interface SettingsViewProps {
   onSetAppLockMt5Enabled: (enabled: boolean) => { ok: boolean; message: string };
   onVerifyAppLockPin: (pin: string) => Promise<{ ok: boolean; message: string }>;
   onVerifyAppLockPattern: (dots: number[]) => Promise<{ ok: boolean; message: string }>;
+  sessionActive: boolean;
+  onSetMultiAccountModeEnabled: (enabled: boolean) => { ok: boolean; message: string };
+  onAddRegisteredAccount: (accountNumber: string, label?: string, riskPerSetupUsd?: number | null) => { ok: boolean; message: string };
+  onUpdateRegisteredAccountRisk: (accountNumber: string, riskPerSetupUsd: number | null) => { ok: boolean; message: string };
+  onRemoveRegisteredAccount: (accountNumber: string) => { ok: boolean; message: string };
 }
 
 export function SettingsView({
@@ -39,6 +44,11 @@ export function SettingsView({
   onSetAppLockMt5Enabled,
   onVerifyAppLockPin,
   onVerifyAppLockPattern,
+  sessionActive,
+  onSetMultiAccountModeEnabled,
+  onAddRegisteredAccount,
+  onUpdateRegisteredAccountRisk,
+  onRemoveRegisteredAccount,
 }: SettingsViewProps) {
   const active = state.activeRules;
   const pending = state.pendingTier2Items;
@@ -385,6 +395,15 @@ export function SettingsView({
           </div>
         </section>
 
+        <MultiAccountSettingsCard
+          state={state}
+          sessionActive={sessionActive}
+          onSetMultiAccountModeEnabled={onSetMultiAccountModeEnabled}
+          onAddRegisteredAccount={onAddRegisteredAccount}
+          onUpdateRegisteredAccountRisk={onUpdateRegisteredAccountRisk}
+          onRemoveRegisteredAccount={onRemoveRegisteredAccount}
+        />
+
         <AppLockSettingsCard
           state={state}
           onSetAppLockPin={onSetAppLockPin}
@@ -397,6 +416,245 @@ export function SettingsView({
         />
       </div>
     </div>
+  );
+}
+
+function MultiAccountSettingsCard({
+  state,
+  sessionActive,
+  onSetMultiAccountModeEnabled,
+  onAddRegisteredAccount,
+  onUpdateRegisteredAccountRisk,
+  onRemoveRegisteredAccount,
+}: Pick<
+  SettingsViewProps,
+  | 'state'
+  | 'sessionActive'
+  | 'onSetMultiAccountModeEnabled'
+  | 'onAddRegisteredAccount'
+  | 'onUpdateRegisteredAccountRisk'
+  | 'onRemoveRegisteredAccount'
+>) {
+  const anyLocked = state.registeredAccounts.some((a) => a.lockedThisSession);
+  const canEdit = !sessionActive && !anyLocked;
+  const defaultRisk = state.activeRules.propRiskUsd;
+  const [accountNumDraft, setAccountNumDraft] = useState('');
+  const [accountLabelDraft, setAccountLabelDraft] = useState('');
+  const [accountRiskDraft, setAccountRiskDraft] = useState('');
+  const [riskDrafts, setRiskDrafts] = useState<Record<string, string>>({});
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  return (
+    <section
+      className={`rounded-xl bg-[#12161E]/90 border ${
+        state.multiAccountModeEnabled ? 'border-[#2ECC71]/55' : 'border-[#283040]'
+      } p-5 space-y-4`}
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="text-base font-bold text-[#F1F5F9]">Multi-Account Mode</h3>
+          <p className={`text-xs ${state.multiAccountModeEnabled ? 'text-[#2ECC71]' : 'text-[#94A3B8]'}`}>
+            {state.multiAccountModeEnabled
+              ? `ON — ${state.registeredAccounts.length} accounts | Per-account risk & locks`
+              : 'OFF — Standard single-account locking'}
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={!canEdit}
+          onClick={() => {
+            const res = onSetMultiAccountModeEnabled(!state.multiAccountModeEnabled);
+            setFeedback({ ok: res.ok, text: res.message });
+          }}
+          className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors shrink-0 ${
+            !canEdit ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+          } ${
+            state.multiAccountModeEnabled
+              ? 'bg-[#2ECC71] text-black'
+              : 'bg-[#1B202B] text-[#CBD5E1] border border-[#283040]'
+          }`}
+        >
+          {state.multiAccountModeEnabled ? 'ON' : 'OFF'}
+        </button>
+      </div>
+
+      <p className="text-xs text-[#94A3B8] leading-relaxed">
+        On Android, MT5 requires tapping ☰ to verify the active account number before trading. Each account has its own risk per setup ($); blank uses the default (${defaultRisk.toFixed(2)}). As soon as that account hits its risk limit, trading on that account is immediately blocked for the session. Full MT5 block triggers only when all registered accounts are locked.
+      </p>
+
+      {!canEdit && (
+        <p className="text-xs font-semibold text-[#FFAB40]">
+          {sessionActive
+            ? 'Editing locked while a trading session is active.'
+            : 'Editing locked while an account is locked for this session.'}
+        </p>
+      )}
+
+      {state.registeredAccounts.length > 0 ? (
+        <div className="space-y-2.5">
+          {state.registeredAccounts.map((acc) => {
+            const draftVal =
+              riskDrafts[acc.accountNumber] !== undefined
+                ? riskDrafts[acc.accountNumber]
+                : acc.riskPerSetupUsd != null
+                  ? String(acc.riskPerSetupUsd)
+                  : '';
+            const activeRiskLabel =
+              acc.riskPerSetupUsd != null
+                ? `$${acc.riskPerSetupUsd.toFixed(2)} / setup`
+                : `Default ($${defaultRisk.toFixed(2)})`;
+            return (
+              <div
+                key={acc.accountNumber}
+                className="rounded-lg bg-[#0C0E12] border border-[#283040] px-3 py-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className={`text-sm font-bold font-mono-tabular ${acc.lockedThisSession ? 'text-[#FF4D4F]' : 'text-[#F1F5F9]'}`}>
+                      {acc.accountNumber}
+                    </div>
+                    {acc.label && <div className="text-[11px] text-[#94A3B8] truncate">{acc.label}</div>}
+                    <div className="text-[11px] font-mono-tabular text-[#FFAB40]">
+                      Risk per setup: {activeRiskLabel}
+                    </div>
+                    {acc.lockedThisSession && acc.lockReason && (
+                      <div className="text-[11px] text-[#FF4D4F]">{acc.lockReason}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`px-2 py-1 rounded text-[10px] font-bold ${
+                        acc.lockedThisSession
+                          ? 'bg-[#FF4D4F]/20 text-[#FF4D4F]'
+                          : 'bg-[#2ECC71]/20 text-[#2ECC71]'
+                      }`}
+                    >
+                      {acc.lockedThisSession ? 'LOCKED' : 'ACTIVE'}
+                    </span>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = onRemoveRegisteredAccount(acc.accountNumber);
+                          setFeedback({ ok: res.ok, text: res.message });
+                        }}
+                        className="px-2.5 py-1 rounded border border-[#283040] text-[11px] text-[#CBD5E1] hover:border-[#FF4D4F] cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {canEdit && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="any"
+                      min="1"
+                      placeholder={`Risk / Setup ($) — default $${defaultRisk.toFixed(0)}`}
+                      value={draftVal}
+                      onChange={(e) =>
+                        setRiskDrafts((prev) => ({ ...prev, [acc.accountNumber]: e.target.value }))
+                      }
+                      className="flex-1 min-h-[38px] rounded-lg bg-[#090B0F] border border-[#283040] px-3 text-xs font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trim = draftVal.trim();
+                        const parsed = trim === '' ? null : Number(trim);
+                        if (trim !== '' && (!Number.isFinite(parsed) || (parsed as number) < 1)) {
+                          setFeedback({
+                            ok: false,
+                            text: `Risk per setup for ${acc.accountNumber} must be at least $1.`,
+                          });
+                          return;
+                        }
+                        const res = onUpdateRegisteredAccountRisk(acc.accountNumber, parsed);
+                        setFeedback({ ok: res.ok, text: res.message });
+                        if (res.ok) {
+                          setRiskDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[acc.accountNumber];
+                            return next;
+                          });
+                        }
+                      }}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#FF5722] text-white text-[11px] font-bold hover:bg-[#F4511E] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Save Risk
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="text-xs text-[#FFAB40]">
+          No accounts registered yet. Add at least 2 full account numbers (e.g. 1049856080).
+        </p>
+      )}
+
+      {canEdit && (
+        <div className="space-y-2.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="Account Number (e.g. 1049856080)"
+              value={accountNumDraft}
+              onChange={(e) => setAccountNumDraft(e.target.value.replace(/\D/g, '').slice(0, 12))}
+              className="w-full min-h-[40px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-xs font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
+            />
+            <input
+              type="text"
+              placeholder="Label (optional)"
+              value={accountLabelDraft}
+              onChange={(e) => setAccountLabelDraft(e.target.value.slice(0, 24))}
+              className="w-full min-h-[40px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-xs text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
+            />
+          </div>
+          <input
+            type="number"
+            step="any"
+            min="1"
+            placeholder={`Risk per Setup ($) — optional, blank = default ($${defaultRisk.toFixed(2)})`}
+            value={accountRiskDraft}
+            onChange={(e) => setAccountRiskDraft(e.target.value)}
+            className="w-full min-h-[40px] rounded-lg bg-[#0C0E12] border border-[#283040] px-3 text-xs font-mono-tabular text-[#F1F5F9] focus:outline-none focus:border-[#FF5722]"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const trim = accountRiskDraft.trim();
+              const parsedRisk = trim === '' ? null : Number(trim);
+              if (trim !== '' && (!Number.isFinite(parsedRisk) || (parsedRisk as number) < 1)) {
+                setFeedback({ ok: false, text: 'Risk per setup must be at least $1 (or leave blank for default).' });
+                return;
+              }
+              const res = onAddRegisteredAccount(accountNumDraft, accountLabelDraft, parsedRisk);
+              setFeedback({ ok: res.ok, text: res.message });
+              if (res.ok) {
+                setAccountNumDraft('');
+                setAccountLabelDraft('');
+                setAccountRiskDraft('');
+              }
+            }}
+            className="w-full min-h-[40px] rounded-lg bg-[#FF5722] text-white text-xs font-bold hover:bg-[#F4511E] transition-colors cursor-pointer"
+          >
+            Register Account
+          </button>
+        </div>
+      )}
+
+      {feedback && (
+        <p className={`text-xs font-semibold ${feedback.ok ? 'text-[#2ECC71]' : 'text-[#FF4D4F]'}`}>
+          {feedback.text}
+        </p>
+      )}
+    </section>
   );
 }
 

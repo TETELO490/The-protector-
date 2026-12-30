@@ -30,8 +30,47 @@ enum class OverlayType {
     MONITOR_LOCK_BANNER,
     MONITOR_NEW_ORDER_BLOCK,
     PROP_SECOND_SETUP_BLOCK,
-    APP_LOCK_MT5
+    APP_LOCK_MT5,
+    MULTI_ACCOUNT_VERIFY,
+    MULTI_ACCOUNT_LOCKED_SWITCH,
+    MULTI_ACCOUNT_UNREGISTERED
 }
+
+enum class MultiAccountVerifyState(val label: String) {
+    NOT_NEEDED("OFF"),
+    VERIFY("VERIFY"),
+    ACTIVE("ACTIVE"),
+    LOCKED("LOCKED"),
+    UNREGISTERED("UNREGISTERED"),
+    ALL_LOCKED("ALL LOCKED")
+}
+
+data class RegisteredTradingAccount(
+    val accountNumber: String,
+    val label: String = "",
+    val riskPerSetupUsd: Double? = null,
+    val lockedThisSession: Boolean = false,
+    val lockReason: String = "",
+    val lockedAtEpochMs: Long = 0L
+)
+
+data class TouchHoleRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val isValid: Boolean
+        get() = right > left && bottom > top
+}
+
+data class MultiAccountOverlaySpec(
+    val state: MultiAccountVerifyState = MultiAccountVerifyState.VERIFY,
+    val accountNumber: String = "",
+    val message: String = "Tap ☰ to verify account",
+    val hamburgerHole: TouchHoleRect? = null,
+    val manageAccountsHole: TouchHoleRect? = null
+)
 
 enum class AppLockMethod(val label: String) {
     BOTH("PIN + Pattern (Both)"),
@@ -155,7 +194,12 @@ data class Mt5Snapshot(
     val detectedPositionCount: Int? = null,
     val rawNodeCount: Int = 0,
     val lastUpdatedEpochMs: Long = 0L,
-    val source: String = "NONE"
+    val source: String = "NONE",
+    val detectedDrawerOpen: Boolean = false,
+    val detectedAccountNumber: String? = null,
+    val detectedManageAccountsScreen: Boolean = false,
+    val hamburgerBounds: TouchHoleRect? = null,
+    val manageAccountsBounds: TouchHoleRect? = null
 ) {
     val hasAccountData: Boolean
         get() = balance != null || equity != null || floatingPnl != null || positions.isNotEmpty()
@@ -254,6 +298,12 @@ data class ProtectorUiState(
     val protectionStarted: Boolean = false,
     val testingBypassEnabled: Boolean = false,
     val appLock: AppLockState = AppLockState(),
+    val multiAccountModeEnabled: Boolean = false,
+    val registeredAccounts: List<RegisteredTradingAccount> = emptyList(),
+    val verifiedAccountNumber: String? = null,
+    val multiAccountVerifyState: MultiAccountVerifyState = MultiAccountVerifyState.NOT_NEEDED,
+    val multiAccountLastReadAccount: String? = null,
+    val multiAccountLastReadFailed: Boolean = false,
     val lastReadError: String = UNKNOWN_MT5_TEXT,
     val lastTrustedEpochMs: Long = 0L
 )

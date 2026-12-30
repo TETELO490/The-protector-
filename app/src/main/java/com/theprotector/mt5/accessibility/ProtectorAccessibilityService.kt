@@ -72,6 +72,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
         scope.launch {
+            app.repository.onServiceRestartResetMultiAccountVerification()
             app.repository.initialize()
             app.repository.onAccessibilityStateChanged(enabled = true)
         }
@@ -175,8 +176,9 @@ class ProtectorAccessibilityService : AccessibilityService() {
         }
 
         // 3. Throttle noisy content changes while keeping window state/split-screen events instantaneous
+        val contentThrottleMs = if (app.repository.isMultiAccountModeActive()) 75L else 200L
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-            now - lastParseTimeMs < 200L
+            now - lastParseTimeMs < contentThrottleMs
         ) {
             return
         }
@@ -426,6 +428,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             instance = null
         }
         val app = application as ProtectorApp
+        app.repository.onServiceRestartResetMultiAccountVerification()
         CoroutineScope(Dispatchers.Default).launch {
             app.repository.onAccessibilityStateChanged(enabled = false)
         }

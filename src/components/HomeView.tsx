@@ -147,6 +147,43 @@ export function HomeView({
         </div>
       </div>
 
+      {state.multiAccountModeEnabled && (
+        <section className="rounded-xl bg-[#090B0F]/52 backdrop-blur-[2px] border border-[#332D22] p-5 space-y-3">
+          <div className="flex items-center justify-between gap-4 border-b border-[#283040] pb-2.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+              Multi-Account Status
+            </h2>
+            <span className="text-xs font-mono-tabular font-bold text-[#FFAB40]">
+              {state.registeredAccounts.length} registered
+            </span>
+          </div>
+          <div className="divide-y divide-[#283040]">
+            {state.registeredAccounts.map((acc) => {
+              const riskLabel =
+                acc.riskPerSetupUsd != null
+                  ? `$${acc.riskPerSetupUsd.toFixed(0)}/setup`
+                  : `$${state.activeRules.propRiskUsd.toFixed(0)} def`;
+              return (
+                <div key={acc.accountNumber} className="py-2 flex items-center justify-between gap-4 text-sm">
+                  <span className="font-mono-tabular text-[#F1F5F9]">
+                    {acc.label
+                      ? `${acc.accountNumber} (${acc.label}) • ${riskLabel}`
+                      : `${acc.accountNumber} • ${riskLabel}`}
+                  </span>
+                  <span
+                    className={`text-xs font-bold font-mono-tabular ${
+                      acc.lockedThisSession ? 'text-[#FF4D4F]' : 'text-[#2ECC71]'
+                    }`}
+                  >
+                    {acc.lockedThisSession ? 'LOCKED' : 'ACTIVE'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Main 2-Column Content Split */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
         {/* Left: Real MT5 Snapshot (STRICTLY UNKNOWN in web browser) */}
