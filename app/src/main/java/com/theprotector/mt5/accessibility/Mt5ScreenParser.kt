@@ -180,6 +180,10 @@ object Mt5ScreenParser {
                 dLower.startsWith("equity") ||
                 dLower.startsWith("margin") ||
                 dLower.startsWith("free margin") ||
+                dLower.startsWith("trade") ||
+                dLower.startsWith("positions") ||
+                dLower.startsWith("profit") ||
+                dLower.startsWith("p/l") ||
                 dLower.contains("manage accounts") ||
                 sideLotsOnlyRegex.containsMatchIn(desc)
             ) {
@@ -400,7 +404,7 @@ object Mt5ScreenParser {
         val hasBalance = allLower.any { it.startsWith("balance") }
         val hasEquity = allLower.any { it.startsWith("equity") }
         val hasFreeMargin = allLower.any { it.contains("free margin") }
-        val hasPositions = allLower.any { it == "positions" || it.startsWith("positions:") }
+        val hasPositions = hasPositionsHeader(allLower)
         if ((hasBalance && hasEquity) || (hasEquity && hasFreeMargin) || (hasBalance && hasPositions)) {
             return true
         }
@@ -409,7 +413,12 @@ object Mt5ScreenParser {
     }
 
     private fun hasPositionsHeader(allLower: List<String>): Boolean {
-        return allLower.any { it == "positions" || it.startsWith("positions:") }
+        return allLower.any {
+            it == "positions" ||
+                it.startsWith("positions:") ||
+                it.startsWith("positions ") ||
+                it.startsWith("positions(")
+        }
     }
 
     private fun detectNoPositionsText(allLower: List<String>): Boolean {
@@ -500,7 +509,23 @@ object Mt5ScreenParser {
             }
         }
 
-        // 3. Explicit Profit / P/L / Floating label anywhere on Trade tab
+        // 3. Positions header row floating PnL (some MT5/MT4 builds display total PnL right on the "Positions" section row)
+        for (i in tokens.indices) {
+            val lower = tokens[i].lowercase()
+            if (lower == "positions" || lower.startsWith("positions:") || lower.startsWith("positions(")) {
+                val afterPos = substringAfterIgnoreCase(tokens[i], "positions").removePrefix(":").trim()
+                if (afterPos.isNotEmpty() && signedMoneyWithDecimalRegex.matches(afterPos)) {
+                    val parsed = parseMoney(afterPos)
+                    if (parsed != null) return parsed to afterPos
+                }
+                if (i + 1 < tokens.size && signedMoneyWithDecimalRegex.matches(tokens[i + 1])) {
+                    val parsed = parseMoney(tokens[i + 1])
+                    if (parsed != null) return parsed to tokens[i + 1]
+                }
+            }
+        }
+
+        // 4. Explicit Profit / P/L / Floating label anywhere on Trade tab
         val explicit = extractLabeledMoney(tokens, listOf("profit", "p/l", "floating"))
         if (explicit.first != null && explicit.second != null && (positions.isNotEmpty() || explicit.first!! != 0.0)) {
             return explicit.first!! to explicit.second!!
@@ -569,10 +594,14 @@ object Mt5ScreenParser {
                 var takeProfit: String? = null
 
                 val lookAheadEnd = minOf(tokens.size, i + 10)
+                var skipNextValue = false
                 for (j in i + 1 until lookAheadEnd) {
                     val next = tokens[j]
                     val nextLower = next.lowercase()
-                    if (symbolSideLotsRegex.containsMatchIn(next) || sideLotsOnlyRegex.containsMatchIn(next) || nextLower == "orders") {
+                    if (symbolSideLotsRegex.containsMatchIn(next) ||
+                        sideLotsOnlyRegex.containsMatchIn(next) ||
+                        nextLower == "orders"
+                    ) {
                         break
                     }
 
@@ -583,22 +612,49 @@ object Mt5ScreenParser {
                         takeProfit = m.groupValues[1].trim()
                     }
 
-                    // Never confuse price arrows ("2650.45 → 2648.45") or S/L & T/P tokens with floating profit
-                    if (next.contains("→") || next.contains("->") || nextLower.startsWith("s/l") || nextLower.startsWith("t/p")) {
+                    // Expanded position detail rows list Swap / Commission / S/L / T/P AFTER main PnL — never overwrite position profit with them
+                    if (nextLower.startsWith("swap") ||
+                        nextLower.startsWith("commission") ||
+                        nextLower.startsWith("charges") ||
+                        nextLower.startsWith("fee") ||
+                        nextLower.startsWith("comment") ||
+                        nextLower.startsWith("id:") ||
+                        nextLower.startsWith("magic")
+                    ) {
+                        if (signedProfit != null || lastMoneyProfit != null) {
+                            break
+                        }
+                        skipNextValue = !next.any { it.isDigit() }
+                        continue
+                    }
+
+                    // Never confuse price arrows ("2650.45 → 2648.45") or S/L & T/P labels/values with floating profit
+                    if (next.contains("→") || next.contains("->") || nextLower.startsWith("s/l") || nextLower.startsWith("s / l") ||
+                        nextLower.startsWith("t/p") || nextLower.startsWith("t / p") || nextLower == "sl" || nextLower == "tp"
+                    ) {
+                        skipNextValue = !next.any { it.isDigit() } || next.endsWith(":")
+                        continue
+                    }
+                    if (skipNextValue) {
+                        skipNextValue = false
                         continue
                     }
 
                     if (signedMoneyWithDecimalRegex.matches(next)) {
-                        val parsed = parseMoney(next)
-                        if (parsed != null) {
-                            signedProfit = parsed
-                            signedProfitText = next
+                        if (signedProfit == null) {
+                            val parsed = parseMoney(next)
+                            if (parsed != null) {
+                                signedProfit = parsed
+                                signedProfitText = next
+                            }
                         }
                     } else if (pureMoneyRegex.matches(next)) {
-                        val parsed = parseMoney(next)
-                        if (parsed != null) {
-                            lastMoneyProfit = parsed
-                            lastMoneyProfitText = next
+                        if (signedProfit == null && lastMoneyProfit == null) {
+                            val parsed = parseMoney(next)
+                            if (parsed != null) {
+                                lastMoneyProfit = parsed
+                                lastMoneyProfitText = next
+                            }
                         }
                     }
                 }
