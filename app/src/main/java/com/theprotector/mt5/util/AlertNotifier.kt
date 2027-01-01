@@ -123,8 +123,11 @@ object AlertNotifier {
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent)
             .build()
@@ -146,16 +149,26 @@ object AlertNotifier {
         } catch (_: Exception) {
         }
 
-        // Audible alert sound (tries alarm ringtone, falls back to ToneGenerator)
+        // Audible alert sound (uses ALARM usage so ringer mute won't silence critical risk warnings)
+        var played = false
         try {
             val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val ringtone = RingtoneManager.getRingtone(context, alarmUri)
-            ringtone?.play()
+            if (ringtone != null) {
+                ringtone.audioAttributes = android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                ringtone.play()
+                played = true
+            }
         } catch (_: Exception) {
+        }
+        if (!played) {
             try {
-                val tone = ToneGenerator(AudioManager.STREAM_ALARM, 90)
-                tone.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 900)
+                val tone = ToneGenerator(AudioManager.STREAM_ALARM, 95)
+                tone.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1000)
             } catch (_: Exception) {
             }
         }

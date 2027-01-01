@@ -121,8 +121,8 @@ fun HomeScreen(
         // Active drawdown countdown alert banner
         if (state.countdownActive) {
             AlertBannerCard(
-                title = "⚠️ PnL -$${String.format("%.0f", activeRiskUsd)} - MAKE SURE HARD SL IS PLACED",
-                body = "Remaining: ${SessionClock.formatCountdown(state.countdownRemainingSeconds)} (Cannot be cancelled)",
+                title = "⚠️ Risk -$${String.format("%.0f", activeRiskUsd)} Hit — MT5/MT4 Will Lock",
+                body = "Remaining: ${SessionClock.formatCountdown(state.countdownRemainingSeconds)} • Locks when timer ends or trade closes",
                 color = DangerRed
             )
         }

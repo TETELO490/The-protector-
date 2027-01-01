@@ -40,6 +40,12 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
     val context = LocalContext.current
     val mt5Installed = PermissionChecker.isMt5Installed(context)
     val snap = state.mt5Snapshot
+    val activeRiskUsd = if (state.multiAccountModeEnabled && state.verifiedAccountNumber != null) {
+        state.registeredAccounts.find { it.accountNumber == state.verifiedAccountNumber }?.riskPerSetupUsd
+            ?: state.activeRules.propRiskUsd
+    } else {
+        state.activeRules.propRiskUsd
+    }
     val scroll = rememberScrollState()
 
     Column(
@@ -73,6 +79,13 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                 InfoRow("MT5 Foreground", if (snap.isMt5Foreground) "YES" else "NO", if (snap.isMt5Foreground) SafeGreen else TextSecondary)
                 InfoRow("Trade Tab Detected", if (snap.isTradeTabDetected) "YES" else "NO", if (snap.isTradeTabDetected) SafeGreen else EmberAmber)
                 InfoRow("New Order Screen", if (snap.isNewOrderScreenDetected) "DETECTED" else "NO", if (snap.isNewOrderScreenDetected) DangerRed else TextSecondary)
+                if (state.multiAccountModeEnabled) {
+                    InfoRow(
+                        "Multi-Account",
+                        state.verifiedAccountNumber?.let { "Verified: $it" } ?: state.multiAccountVerifyState.label,
+                        if (state.verifiedAccountNumber != null) SafeGreen else EmberAmber
+                    )
+                }
                 InfoRow(
                     "Last Read",
                     if (snap.lastUpdatedEpochMs > 0L) SessionClock.formatDateTimeSast(snap.lastUpdatedEpochMs) else "Never"
@@ -98,7 +111,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                     snap.floatingPnlText ?: UNKNOWN_MT5_TEXT,
                     when {
                         snap.floatingPnl == null -> EmberAmber
-                        snap.floatingPnl <= -state.activeRules.propRiskUsd -> DangerRed
+                        snap.floatingPnl <= -activeRiskUsd -> DangerRed
                         snap.floatingPnl < 0.0 -> EmberAmber
                         else -> SafeGreen
                     }
@@ -112,7 +125,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
         ) {
             Text("OPEN POSITIONS", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                "Trigger threshold -$${String.format("%.2f", state.activeRules.propRiskUsd)}",
+                "Trigger threshold -$${String.format("%.2f", activeRiskUsd)}",
                 color = EmberAmber,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace
@@ -164,7 +177,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                             Text(
                                 pos.profitText,
                                 color = when {
-                                    (pos.profit ?: 0.0) <= -state.activeRules.propRiskUsd -> DangerRed
+                                    (pos.profit ?: 0.0) <= -activeRiskUsd -> DangerRed
                                     (pos.profit ?: 0.0) < 0.0 -> EmberAmber
                                     else -> SafeGreen
                                 },

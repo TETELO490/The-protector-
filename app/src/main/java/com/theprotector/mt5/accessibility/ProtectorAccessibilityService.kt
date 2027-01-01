@@ -12,13 +12,17 @@ import com.theprotector.mt5.util.AlertNotifier
 import com.theprotector.mt5.util.PermissionChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class ProtectorAccessibilityService : AccessibilityService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var livePollJob: Job? = null
     private var lastParseTimeMs = 0L
     private var lastSettingsCheckMs = 0L
 
@@ -85,6 +89,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
 
         // Expired / never approved / Admin build: ALL protection OFF, MT5/MT4 & Settings fully unlocked
         if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+            stopLivePolling()
             ProtectorForegroundService.stop(this)
             scope.launch {
                 app.repository.forceClearAllOverlaysForExpiredLicense()
@@ -97,6 +102,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
         // 1. Guard Android Settings / Package Installer against bypassing The Protector
         if (isGuardedSystemPackage(pkg)) {
             if (findVisibleTradingWindowPackage() == null) {
+                stopLivePolling()
                 scope.launch {
                     app.repository.onTradingAppExitedForeground()
                 }
@@ -119,6 +125,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 eventClassName.endsWith("MainActivity")
             ) {
+                stopLivePolling()
                 scope.launch {
                     app.repository.onProtectedSettingsExited()
                     app.repository.onTradingAppExitedForeground()
@@ -150,6 +157,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
             if (overlayActive && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 return
             }
+            stopLivePolling()
             scope.launch {
                 app.repository.onProtectedSettingsExited()
                 app.repository.onTradingAppExitedForeground()
@@ -162,6 +170,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
         // first frame AND kick immediately to Home so zero MT5 buttons can ever be pressed.
         val instantHardLock = app.repository.evaluateHardLockSync()
         if (instantHardLock != null) {
+            stopLivePolling()
             app.repository.showImmediateHardLockSync(instantHardLock)
             val wentHome = performGlobalAction(GLOBAL_ACTION_HOME)
             if (!wentHome) {
@@ -180,50 +189,88 @@ class ProtectorAccessibilityService : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             now - lastParseTimeMs < contentThrottleMs
         ) {
+            ensureLivePolling(app)
             return
         }
         lastParseTimeMs = now
 
         val targetPkg = if (isTradingEvent) pkg else visibleTradingPkg
-        val root = try {
-            val active = rootInActiveWindow
-            if (active != null && active.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
-                active
-            } else {
-                @Suppress("DEPRECATION")
-                active?.recycle()
-                findTradingWindowRoot(targetPkg)
-            }
-        } catch (_: Exception) {
-            null
-        }
-
-        val snapshot = if (root != null) {
-            try {
-                if (root.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
-                    Mt5ScreenParser.parseRoot(root, now)
-                } else {
-                    Mt5Snapshot(
-                        isMt5Foreground = true,
-                        lastUpdatedEpochMs = now,
-                        source = "WINDOW_VISIBLE:${targetPkg ?: "UNKNOWN"}"
-                    )
-                }
-            } finally {
-                @Suppress("DEPRECATION")
-                root.recycle()
-            }
-        } else {
-            Mt5Snapshot(
-                isMt5Foreground = true,
-                lastUpdatedEpochMs = now,
-                source = "WINDOW_VISIBLE:${targetPkg ?: "UNKNOWN"}"
-            )
-        }
+        val snapshot = parseTradingSnapshot(targetPkg, now)
 
         scope.launch {
             app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
         }
+        ensureLivePolling(app)
+    }
+
+    private fun parseTradingSnapshot(targetPkg: String?, now: Long): Mt5Snapshot {
+        var primarySnapshot: Mt5Snapshot? = null
+        val active = try { rootInActiveWindow } catch (_: Exception) { null }
+        if (active != null) {
+            try {
+                if (active.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
+                    val parsed = Mt5ScreenParser.parseRoot(active, now)
+                    primarySnapshot = parsed
+                    if (parsed.source != "ACCESSIBILITY_NON_TRADE_TAB") {
+                        return parsed
+                    }
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                active.recycle()
+            }
+        }
+
+        val fallbackRoot = findTradingWindowRoot(targetPkg)
+        if (fallbackRoot != null) {
+            try {
+                if (fallbackRoot.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
+                    val fallbackParsed = Mt5ScreenParser.parseRoot(fallbackRoot, now)
+                    if (primarySnapshot == null || fallbackParsed.source != "ACCESSIBILITY_NON_TRADE_TAB") {
+                        return fallbackParsed
+                    }
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                fallbackRoot.recycle()
+            }
+        }
+
+        return primarySnapshot ?: Mt5Snapshot(
+            isMt5Foreground = true,
+            lastUpdatedEpochMs = now,
+            source = "WINDOW_VISIBLE:${targetPkg ?: "UNKNOWN"}"
+        )
+    }
+
+    private fun ensureLivePolling(app: ProtectorApp) {
+        if (livePollJob?.isActive == true) return
+        livePollJob = scope.launch {
+            while (isActive) {
+                delay(400L)
+                if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
+                    break
+                }
+                val visiblePkg = findVisibleTradingWindowPackage()
+                if (visiblePkg == null) {
+                    app.repository.onTradingAppExitedForeground()
+                    break
+                }
+                if (app.repository.evaluateHardLockSync() != null) {
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                lastParseTimeMs = now
+                val snapshot = parseTradingSnapshot(visiblePkg, now)
+                app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
+            }
+            livePollJob = null
+        }
+    }
+
+    private fun stopLivePolling() {
+        livePollJob?.cancel()
+        livePollJob = null
     }
 
     /**
@@ -254,16 +301,25 @@ class ProtectorAccessibilityService : AccessibilityService() {
     private fun findTradingWindowRoot(targetPkg: String?): AccessibilityNodeInfo? {
         return try {
             val allWindows = windows ?: return null
+            var fallback: AccessibilityNodeInfo? = null
             for (win in allWindows) {
                 val root = win.root ?: continue
                 val pkg = root.packageName?.toString()
                 if (pkg in MONITORED_TRADING_PACKAGES && (targetPkg == null || pkg == targetPkg)) {
-                    return root
+                    if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        @Suppress("DEPRECATION")
+                        fallback?.recycle()
+                        return root
+                    }
+                    if (fallback == null) {
+                        fallback = root
+                        continue
+                    }
                 }
                 @Suppress("DEPRECATION")
                 root.recycle()
             }
-            null
+            fallback
         } catch (_: Exception) {
             null
         }
@@ -419,11 +475,13 @@ class ProtectorAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        stopLivePolling()
         // Keep watching; no fake data emitted
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopLivePolling()
         if (instance === this) {
             instance = null
         }

@@ -172,7 +172,7 @@ fun SettingsScreen(
             feedback = riskFeedback,
             onCancel = { onCancelPendingTier2Setting(Tier2FieldKey.PROP_RISK_USD) },
             onSave = {
-                val v = propRisk.toDoubleOrNull()
+                val v = propRisk.trim().replace(',', '.').toDoubleOrNull()
                 if (v == null || v < 1.0) {
                     riskFeedback = false to "Risk / SL threshold must be at least $1."
                 } else {
@@ -550,7 +550,7 @@ private fun MultiAccountSettingsCard(
                                     )
                                     Button(
                                         onClick = {
-                                            val t = riskEditText.trim()
+                                            val t = riskEditText.trim().replace(',', '.')
                                             val parsed = if (t.isEmpty()) null else t.toDoubleOrNull()
                                             if (t.isNotEmpty() && (parsed == null || parsed < 1.0)) {
                                                 feedback = false to "Risk per setup for ${acc.accountNumber} must be at least $1."
@@ -611,7 +611,7 @@ private fun MultiAccountSettingsCard(
                 )
                 Button(
                     onClick = {
-                        val t = accountRiskDraft.trim()
+                        val t = accountRiskDraft.trim().replace(',', '.')
                         val parsedRisk = if (t.isEmpty()) null else t.toDoubleOrNull()
                         if (t.isNotEmpty() && (parsedRisk == null || parsedRisk < 1.0)) {
                             feedback = false to "Risk per setup must be at least $1 (or leave blank for default)."

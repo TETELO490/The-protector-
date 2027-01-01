@@ -13,9 +13,9 @@ import java.util.Locale
  */
 object Mt5ScreenParser {
 
-    private val numberRegex = Regex("""[-+]?\d[\d\s,]*\.?\d*""")
+    private val numberRegex = Regex("""[-+]?\s*\d[\d\s,]*\.?\d*""")
     private val symbolSideLotsRegex = Regex(
-        """\b([A-Za-z0-9._#\-]{3,16})\s*,?\s*(buy|sell)\s+(?:limit\s+|stop\s+)?(\d+(?:[.,]\d+)?)""",
+        """^([A-Za-z0-9._#\-\s()]{2,32}?)\s*,?\s*\b(buy|sell)\s+(?:limit\s+|stop\s+)?(\d+(?:[.,]\d+)?)\b""",
         RegexOption.IGNORE_CASE
     )
     private val sideLotsOnlyRegex = Regex(
@@ -24,8 +24,12 @@ object Mt5ScreenParser {
     )
     private val slRegex = Regex("""\bS\s*/\s*L\s*:?\s*([\d\s.,]+)""", RegexOption.IGNORE_CASE)
     private val tpRegex = Regex("""\bT\s*/\s*P\s*:?\s*([\d\s.,]+)""", RegexOption.IGNORE_CASE)
-    private val pureMoneyRegex = Regex("""^[-+]?\d[\d\s,]*\.\d{2}(?:\s*[A-Z]{3})?$""")
-    private val currencySymbolRegex = Regex("""^[A-Z]{3,10}(?:[._#][A-Za-z0-9]+)?$""")
+    private val pureMoneyRegex = Regex(
+        """^(?:[-+]\s*)?(?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?$|^\((?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?\)$"""
+    )
+    private val signedMoneyWithDecimalRegex = Regex(
+        """^[-+]\s*(?:[$€£¥R]\s*)?\d[\d\s,]*[.,]\d{1,2}(?:\s*[A-Z]{2,5})?$|^[-+]?\s*(?:[$€£¥R]\s*)?\d[\d\s,]*[.,]\d{2}\s*[A-Z]{2,5}$|^\(\s*\d[\d\s,]*[.,]\d{1,2}\s*\)$"""
+    )
     private val accountNumberTokenRegex = Regex("""(?<![.\d+])(\d{6,12})(?![.\d])""")
 
     private data class NodeEntry(
@@ -55,10 +59,9 @@ object Mt5ScreenParser {
         val isDrawerOpen = !isManageAccountsScreen && detectDrawerOpen(allLower)
         val hamburgerBounds = findHamburgerBounds(entries, screenW, screenH)
         val manageAccountsBounds = if (isDrawerOpen) findManageAccountsBounds(entries) else null
-        val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens) else null
-
         val isNewOrderScreen = detectNewOrderScreen(allLower)
-        val isTradeTab = detectTradeTab(allLower, isNewOrderScreen)
+        val isTradeTab = detectTradeTab(allLower, isNewOrderScreen, tokens)
+        val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens, contentDescs) else null
 
         if (!isTradeTab) {
             return Mt5Snapshot(
@@ -88,29 +91,41 @@ object Mt5ScreenParser {
         val freeMarginPair = extractLabeledMoney(tokens, listOf("free margin"))
 
         val positions = extractPositions(tokens)
-        val headerFloatingPnl = extractHeaderFloatingPnl(tokens, positions)
+        val headerFloatingPnl = extractHeaderFloatingPnl(tokens, entries, positions)
+        val positionProfits = positions.mapNotNull { it.profit }
         val computedFloatingPnl = headerFloatingPnl?.first ?: run {
-            val posProfits = positions.mapNotNull { it.profit }
-            if (posProfits.isNotEmpty()) posProfits.sum() else null
+            if (positionProfits.isNotEmpty()) positionProfits.sum() else null
         }
         val floatingPnlText = headerFloatingPnl?.second ?: computedFloatingPnl?.let {
             String.format(Locale.US, "%.2f", it)
         }
 
-        // If Equity and Balance are both visible and no explicit PnL node matched, equity - balance is exact MT5 floating PnL.
-        val finalFloatingPnl = computedFloatingPnl ?: if (equityPair.first != null && balancePair.first != null && positions.isNotEmpty()) {
+        val explicitEmptyPositions = detectNoPositionsText(allLower)
+        val equityBalanceDiff = if (equityPair.first != null && balancePair.first != null) {
             equityPair.first!! - balancePair.first!!
+        } else {
+            null
+        }
+        val likelyHasOpenTrade = positions.isNotEmpty() ||
+            (!explicitEmptyPositions && (
+                hasPositionsHeader(allLower) ||
+                    (marginPair.first != null && marginPair.first!! > 0.0) ||
+                    (equityBalanceDiff != null && kotlin.math.abs(equityBalanceDiff) >= 0.01)
+                ))
+
+        // If Equity and Balance are both visible and no explicit PnL node matched, equity - balance is real MT5 floating PnL.
+        val finalFloatingPnl = computedFloatingPnl ?: if (equityBalanceDiff != null && likelyHasOpenTrade) {
+            equityBalanceDiff
         } else {
             null
         }
 
         val finalFloatingPnlText = floatingPnlText ?: finalFloatingPnl?.let { String.format(Locale.US, "%.2f", it) }
 
-        val explicitEmptyPositions = detectNoPositionsText(allLower)
         val detectedCount = when {
             positions.isNotEmpty() -> positions.size
             explicitEmptyPositions -> 0
-            // When Balance & Equity are both visible on Trade tab with no "Positions" rows and equal values
+            likelyHasOpenTrade -> 1
             balancePair.first != null && equityPair.first != null &&
                 kotlin.math.abs(equityPair.first!! - balancePair.first!!) < 0.01 &&
                 !hasPositionsHeader(allLower) -> 0
@@ -152,13 +167,25 @@ object Mt5ScreenParser {
         entries: MutableList<NodeEntry>,
         depth: Int
     ) {
-        if (depth > 35 || tokens.size > 600) return
+        if (depth > 35 || tokens.size > 1200) return
 
         val text = node.text?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
+        val desc = node.contentDescription?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
         if (text.isNotEmpty()) {
             tokens.add(text)
+        } else if (desc.isNotEmpty()) {
+            val dLower = desc.lowercase()
+            if (pureMoneyRegex.matches(desc) ||
+                dLower.startsWith("balance") ||
+                dLower.startsWith("equity") ||
+                dLower.startsWith("margin") ||
+                dLower.startsWith("free margin") ||
+                dLower.contains("manage accounts") ||
+                sideLotsOnlyRegex.containsMatchIn(desc)
+            ) {
+                tokens.add(desc)
+            }
         }
-        val desc = node.contentDescription?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
         if (desc.isNotEmpty()) {
             contentDescs.add(desc)
         }
@@ -189,8 +216,6 @@ object Mt5ScreenParser {
     }
 
     private fun detectManageAccountsScreen(allLower: List<String>): Boolean {
-        val hasAccountsTitle = allLower.any { it == "accounts" || it == "manage accounts" }
-        if (!hasAccountsTitle) return false
         val hasDrawerOnlyItems = allLower.any {
             it == "mailbox" || it == "economic calendar" || it == "journal" || it == "traders community"
         }
@@ -203,13 +228,26 @@ object Mt5ScreenParser {
                 it.contains("certificates") ||
                 it.contains("delete account")
         }
-        return hasSwitcherMarkers || (!hasDrawerOnlyItems && allLower.any { it == "accounts" })
+        if (hasSwitcherMarkers && !hasDrawerOnlyItems) return true
+
+        val hasAccountsTitle = allLower.any { it == "accounts" || it == "manage accounts" }
+        if (!hasAccountsTitle) return false
+        return !hasDrawerOnlyItems
     }
 
     private fun detectDrawerOpen(allLower: List<String>): Boolean {
         val hasManage = allLower.any { it == "manage accounts" || it.contains("manage accounts") }
         val hasDrawerItems = allLower.any {
-            it == "mailbox" || it == "journal" || it == "news" || it == "economic calendar" || it == "messages" || it == "settings"
+            it == "mailbox" ||
+                it == "journal" ||
+                it == "news" ||
+                it == "economic calendar" ||
+                it == "messages" ||
+                it == "settings" ||
+                it == "about" ||
+                it == "traders community" ||
+                it == "otp" ||
+                it == "vps"
         }
         return hasManage && hasDrawerItems
     }
@@ -255,44 +293,72 @@ object Mt5ScreenParser {
                 e.text.lowercase().contains("manage accounts")
         } ?: return null
         val r = match.rect
-        // Generous vertical tap band so the full Manage accounts row is clickable, never adjacent rows
+        // Full row height & width padding inside the drawer so tapping anywhere on the row works
         return TouchHoleRect(
-            left = r.left.coerceAtLeast(0),
-            top = (r.top - 16).coerceAtLeast(0),
+            left = 0,
+            top = (r.top - 18).coerceAtLeast(0),
             right = r.right,
-            bottom = r.bottom + 16
+            bottom = r.bottom + 18
         )
     }
 
     /**
-     * Reads the exact MT5 account number shown in the left navigation drawer header (before "Manage accounts").
-     * NEVER guesses: returns null if no clear 6-12 digit account number appears in the drawer header.
+     * Reads the exact MT5/MT4 account number shown in the left navigation drawer header (before "Manage accounts").
+     * NEVER guesses: ignores balances/equity/margin/phone numbers and returns null if no valid account login appears.
      */
-    private fun extractDrawerAccountNumber(tokens: List<String>): String? {
+    private fun extractDrawerAccountNumber(tokens: List<String>, contentDescs: List<String>): String? {
         val manageIdx = tokens.indexOfFirst { it.lowercase().contains("manage accounts") }
-        val headerTokens = if (manageIdx > 0) tokens.subList(0, manageIdx) else tokens.take(12)
+        val headerTokens = if (manageIdx > 0) {
+            tokens.subList((manageIdx - 16).coerceAtLeast(0), manageIdx).asReversed()
+        } else {
+            tokens.take(16)
+        }
+        val candidates = headerTokens + contentDescs.take(10)
 
-        // Pass 1: Look for lines like "1049856080 - Broker-Server", "Account: 1049856080", or "Login 1049856080"
-        for (raw in headerTokens) {
+        fun isForbiddenNumericLine(raw: String): Boolean {
             val lower = raw.lowercase()
-            if (lower.contains("margin") || lower.contains("equity") || lower.contains("balance")) continue
-            val hasAccountContext = lower.contains(" - ") ||
+            if (lower.contains("margin") ||
+                lower.contains("equity") ||
+                lower.contains("balance") ||
+                lower.contains("version") ||
+                lower.contains("build")
+            ) return true
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("+")) return true
+            if (Regex("""\d+[.,]\d{2}\b""").containsMatchIn(trimmed)) return true
+            return false
+        }
+
+        // Pass 1: Lines with account/server separator ("1049856080 - Broker", "1049856080-Broker", "1049856080, Broker", "Login: 1049856080")
+        for (raw in candidates) {
+            if (isForbiddenNumericLine(raw)) continue
+            val lower = raw.lowercase()
+            val hasAccountContext = lower.contains("-") ||
+                lower.contains("|") ||
+                lower.contains(",") ||
                 lower.contains("account") ||
                 lower.contains("login") ||
+                lower.contains("id:") ||
                 lower.contains("real") ||
-                lower.contains("demo")
+                lower.contains("demo") ||
+                lower.contains("live") ||
+                lower.contains("server") ||
+                lower.contains("trial")
             if (hasAccountContext) {
-                val match = accountNumberTokenRegex.find(raw)
+                val match = Regex("""(?<![.\d+])(\d{5,14})(?![.\d])""").find(raw)
                 if (match != null) return match.groupValues[1]
             }
         }
 
-        // Pass 2: Standalone 6-12 digit token in the drawer header (never money like 10000.00 or +phone)
-        for (raw in headerTokens) {
-            val trimmed = raw.trim()
-            if (trimmed.startsWith("+") || trimmed.contains(".")) continue
-            if (Regex("""^\d{6,12}$""").matches(trimmed)) {
-                return trimmed
+        // Pass 2: Standalone 5-14 digit token or multi-line token containing a standalone account ID line
+        for (raw in candidates) {
+            if (isForbiddenNumericLine(raw)) continue
+            for (part in raw.split('\n', '\r')) {
+                val trimmed = part.trim()
+                if (trimmed.startsWith("+") || trimmed.contains(".")) continue
+                if (Regex("""^\d{5,14}$""").matches(trimmed)) {
+                    return trimmed
+                }
             }
         }
 
@@ -302,6 +368,9 @@ object Mt5ScreenParser {
     private fun normalizeText(input: String): String {
         return input
             .replace('\u2212', '-') // Unicode minus
+            .replace('\u2013', '-') // En dash
+            .replace('\u2014', '-') // Em dash
+            .replace('\u2012', '-') // Figure dash
             .replace('\u00A0', ' ') // Non-breaking space
             .replace('\u202F', ' ') // Narrow no-break space
             .trim()
@@ -326,13 +395,17 @@ object Mt5ScreenParser {
         return hasBuyButton && hasSellButton && (hasSlTpInputs || hasVolume)
     }
 
-    private fun detectTradeTab(allLower: List<String>, isNewOrder: Boolean): Boolean {
+    private fun detectTradeTab(allLower: List<String>, isNewOrder: Boolean, tokens: List<String>): Boolean {
         if (isNewOrder) return false
         val hasBalance = allLower.any { it.startsWith("balance") }
         val hasEquity = allLower.any { it.startsWith("equity") }
         val hasFreeMargin = allLower.any { it.contains("free margin") }
         val hasPositions = allLower.any { it == "positions" || it.startsWith("positions:") }
-        return (hasBalance && hasEquity) || (hasEquity && hasFreeMargin) || (hasBalance && hasPositions)
+        if ((hasBalance && hasEquity) || (hasEquity && hasFreeMargin) || (hasBalance && hasPositions)) {
+            return true
+        }
+        // If user scrolled slightly down in Positions, Balance/Equity can scroll off while Positions + order rows remain visible
+        return hasPositions && tokens.any { sideLotsOnlyRegex.containsMatchIn(it) }
     }
 
     private fun hasPositionsHeader(allLower: List<String>): Boolean {
@@ -356,11 +429,15 @@ object Mt5ScreenParser {
             val lower = tokens[i].lowercase()
             if (excludeContains.any { lower.contains(it) }) continue
 
-            val matchedLabel = labels.firstOrNull { lower == it || lower == "$it:" || lower.startsWith("$it:") || lower.startsWith("$it ") }
-                ?: continue
+            val matchedLabel = labels.firstOrNull {
+                lower == it || lower == "$it:" || lower.startsWith("$it:") || lower.startsWith("$it ")
+            } ?: continue
 
-            // Try extracting number from the same token first (e.g. "Balance: 1 250.00")
-            val remainder = tokens[i].substringAfter(matchedLabel, "").removePrefix(":").trim()
+            // Case-insensitive remainder extraction when label & amount share one TextView (e.g. "Balance: 1 250.00")
+            val remainder = tokens[i]
+                .substringAfter(matchedLabel, "", ignoreCase = true)
+                .removePrefix(":")
+                .trim()
             if (remainder.isNotEmpty()) {
                 val parsed = parseMoney(remainder)
                 if (parsed != null) return parsed to remainder
@@ -380,14 +457,23 @@ object Mt5ScreenParser {
 
     private fun extractHeaderFloatingPnl(
         tokens: List<String>,
+        entries: List<NodeEntry>,
         positions: List<Mt5Position>
     ): Pair<Double, String>? {
-        // MT5 Trade tab top toolbar shows total floating PnL right next to "Trade" or currency e.g. "-21.40 USD"
-        for (i in 0 until minOf(tokens.size, 15)) {
+        // 1. Scan toolbar / top section before "Balance", "Equity", "Margin", or "Positions"
+        for (i in tokens.indices) {
             val t = tokens[i]
             val lower = t.lowercase()
-            if (lower == "balance" || lower == "equity" || lower == "margin") break
+            if (lower.startsWith("balance") || lower.startsWith("equity") || lower.startsWith("margin") || lower == "positions") {
+                break
+            }
+            // Combined "Trade -21.40 USD" node
             if (lower.contains("trade")) {
+                val afterTrade = t.substringAfter("trade", "", ignoreCase = true).trim()
+                if (afterTrade.isNotEmpty() && pureMoneyRegex.matches(afterTrade)) {
+                    val parsed = parseMoney(afterTrade)
+                    if (parsed != null) return parsed to afterTrade
+                }
                 for (offset in 1..3) {
                     if (i + offset < tokens.size) {
                         val cand = tokens[i + offset]
@@ -398,13 +484,44 @@ object Mt5ScreenParser {
                     }
                 }
             }
+            // Any signed/currency-tagged money value sitting in the top toolbar above Balance
+            if (signedMoneyWithDecimalRegex.matches(t)) {
+                val parsed = parseMoney(t)
+                if (parsed != null) return parsed to t
+            }
         }
-        // Also accept explicit Profit / P/L label
+
+        // 2. Fallback check in entries top toolbar area (upper 18% of screen) in case contentDesc holds "Trade"
+        for (entry in entries.take(20)) {
+            val candidate = entry.text.ifBlank { entry.desc }
+            if (candidate.isBlank()) continue
+            if (signedMoneyWithDecimalRegex.matches(candidate) && entry.rect.top < 420) {
+                val parsed = parseMoney(candidate)
+                if (parsed != null) return parsed to candidate
+            }
+        }
+
+        // 3. Explicit Profit / P/L / Floating label anywhere on Trade tab
         val explicit = extractLabeledMoney(tokens, listOf("profit", "p/l", "floating"))
-        if (explicit.first != null && explicit.second != null && positions.isNotEmpty()) {
+        if (explicit.first != null && explicit.second != null && (positions.isNotEmpty() || explicit.first!! != 0.0)) {
             return explicit.first!! to explicit.second!!
         }
         return null
+    }
+
+    private fun isLikelyTradingSymbol(raw: String): Boolean {
+        val clean = raw.trim().trimEnd(',')
+        if (clean.length !in 2..32) return false
+        if (!clean.any { it.isLetter() }) return false
+        val lower = clean.lowercase()
+        val forbidden = listOf(
+            "balance", "equity", "margin", "free margin", "margin level",
+            "positions", "orders", "profit", "swap", "commission", "trade", "quotes", "charts", "history", "messages"
+        )
+        if (forbidden.any { lower == it || lower.startsWith("$it:") }) return false
+        if (pureMoneyRegex.matches(clean)) return false
+        if (clean.contains("→") || clean.contains("->")) return false
+        return true
     }
 
     private fun extractPositions(tokens: List<String>): List<Mt5Position> {
@@ -428,16 +545,16 @@ object Mt5ScreenParser {
             var lots: String? = null
 
             val combinedMatch = symbolSideLotsRegex.find(line)
-            if (combinedMatch != null) {
-                symbol = combinedMatch.groupValues[1].uppercase()
+            if (combinedMatch != null && isLikelyTradingSymbol(combinedMatch.groupValues[1])) {
+                symbol = combinedMatch.groupValues[1].trim().trimEnd(',').uppercase()
                 side = combinedMatch.groupValues[2].uppercase()
                 lots = combinedMatch.groupValues[3]
             } else {
                 val sideMatch = sideLotsOnlyRegex.find(line)
                 if (sideMatch != null && i > startIndex) {
-                    val prev = tokens[i - 1]
-                    if (currencySymbolRegex.matches(prev.trim())) {
-                        symbol = prev.trim().uppercase()
+                    val prevClean = tokens[i - 1].trim().trimEnd(',')
+                    if (isLikelyTradingSymbol(prevClean)) {
+                        symbol = prevClean.uppercase()
                         side = sideMatch.groupValues[1].uppercase()
                         lots = sideMatch.groupValues[2]
                     }
@@ -445,16 +562,20 @@ object Mt5ScreenParser {
             }
 
             if (symbol != null && side != null && lots != null) {
-                var profit: Double? = null
-                var profitText = "UNKNOWN"
+                var signedProfit: Double? = null
+                var signedProfitText: String? = null
+                var lastMoneyProfit: Double? = null
+                var lastMoneyProfitText: String? = null
                 var stopLoss: String? = null
                 var takeProfit: String? = null
 
-                val lookAheadEnd = minOf(tokens.size, i + 8)
+                val lookAheadEnd = minOf(tokens.size, i + 10)
                 for (j in i + 1 until lookAheadEnd) {
                     val next = tokens[j]
                     val nextLower = next.lowercase()
-                    if (symbolSideLotsRegex.containsMatchIn(next) || nextLower == "orders") break
+                    if (symbolSideLotsRegex.containsMatchIn(next) || sideLotsOnlyRegex.containsMatchIn(next) || nextLower == "orders") {
+                        break
+                    }
 
                     slRegex.find(next)?.let { m ->
                         stopLoss = m.groupValues[1].trim()
@@ -462,14 +583,29 @@ object Mt5ScreenParser {
                     tpRegex.find(next)?.let { m ->
                         takeProfit = m.groupValues[1].trim()
                     }
-                    if (profit == null && pureMoneyRegex.matches(next)) {
+
+                    // Never confuse price arrows ("2650.45 → 2648.45") or S/L & T/P tokens with floating profit
+                    if (next.contains("→") || next.contains("->") || nextLower.startsWith("s/l") || nextLower.startsWith("t/p")) {
+                        continue
+                    }
+
+                    if (signedMoneyWithDecimalRegex.matches(next)) {
                         val parsed = parseMoney(next)
                         if (parsed != null) {
-                            profit = parsed
-                            profitText = next
+                            signedProfit = parsed
+                            signedProfitText = next
+                        }
+                    } else if (pureMoneyRegex.matches(next)) {
+                        val parsed = parseMoney(next)
+                        if (parsed != null) {
+                            lastMoneyProfit = parsed
+                            lastMoneyProfitText = next
                         }
                     }
                 }
+
+                val profit = signedProfit ?: lastMoneyProfit
+                val profitText = signedProfitText ?: lastMoneyProfitText ?: "UNKNOWN"
 
                 val signature = "${symbol}_${side}_${lots}"
                 result.add(
@@ -491,17 +627,23 @@ object Mt5ScreenParser {
     }
 
     private fun parseMoney(raw: String): Double? {
-        val cleaned = raw
+        val trimmedRaw = raw.trim()
+        val isAccountingNeg = trimmedRaw.startsWith("(") && trimmedRaw.endsWith(")")
+        val cleaned = trimmedRaw
+            .removePrefix("(")
+            .removeSuffix(")")
             .replace(Regex("[A-Za-z$€£¥]"), "")
+            .replace(Regex("""([-+])\s+"""), "$1")
             .trim()
         val match = numberRegex.find(cleaned) ?: return null
         val compact = match.value.replace(" ", "")
         // Handle comma as thousands separator vs decimal comma
         val normalized = when {
             compact.contains(',') && compact.contains('.') -> compact.replace(",", "")
-            compact.contains(',') && compact.substringAfterLast(',').length == 2 -> compact.replace(",", ".")
+            compact.contains(',') && compact.substringAfterLast(',').length in 1..2 -> compact.replace(",", ".")
             else -> compact.replace(",", "")
         }
-        return normalized.toDoubleOrNull()
+        val value = normalized.toDoubleOrNull() ?: return null
+        return if (isAccountingNeg && value > 0.0) -value else value
     }
 }

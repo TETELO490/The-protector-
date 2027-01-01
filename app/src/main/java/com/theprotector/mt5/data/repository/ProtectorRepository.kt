@@ -240,10 +240,14 @@ class ProtectorRepository(private val context: Context) {
     @Volatile
     private var lastLockedAccountPromptNumber: String = ""
 
+    @Volatile
+    private var lastActiveVerifiedAccountForBalance: String? = null
+
     fun isMultiAccountModeActive(): Boolean = multiAccountModeEnabledCached
 
     fun onServiceRestartResetMultiAccountVerification() {
         verifiedAccountNumber = null
+        lastActiveVerifiedAccountForBalance = null
         sawManageAccountsScreen = false
         lastLoggedReadAccount = null
         multiAccountLastReadAccount = null
@@ -838,14 +842,14 @@ class ProtectorRepository(private val context: Context) {
             }
         }
         // Always require fresh ☰ drawer verification when MT5 is minimized/closed and reopened
-        if (multiAccountModeEnabledCached && (verifiedAccountNumber != null || sawManageAccountsScreen)) {
-            val nowElapsed = SessionClock.elapsedRealtime()
-            if (lastMt5VerifiedSeenElapsedMs == 0L || nowElapsed - lastMt5VerifiedSeenElapsedMs > 1_500L) {
-                verifiedAccountNumber = null
-                sawManageAccountsScreen = false
-                lastLoggedReadAccount = null
-                multiAccountVerifyState = MultiAccountVerifyState.VERIFY
-            }
+        if (multiAccountModeEnabledCached) {
+            verifiedAccountNumber = null
+            lastActiveVerifiedAccountForBalance = null
+            sawManageAccountsScreen = false
+            lastLoggedReadAccount = null
+            multiAccountLastReadAccount = null
+            lastLockedAccountPromptNumber = ""
+            multiAccountVerifyState = MultiAccountVerifyState.VERIFY
         }
     }
 
@@ -1560,11 +1564,13 @@ class ProtectorRepository(private val context: Context) {
         var registeredAccounts = ProtectorDataStore.parseRegisteredAccounts(anchor.registeredAccountsJson)
 
         // Multi-Account session reset: when a new active session starts, unlock all registered accounts
+        val allLockedPreviously = registeredAccounts.isNotEmpty() && registeredAccounts.all { it.lockedThisSession }
         if (multiEnabled &&
             sessionEval.sessionType != SessionType.CLOSED &&
             anchor.multiAccountSessionKey != sessionEval.sessionKey &&
             !currentSessionState.isMonitorLockActive &&
-            currentSessionState.lastKnownOpenPositions == 0
+            (currentSessionState.lastKnownOpenPositions == 0 ||
+                (allLockedPreviously && currentSessionState.sessionKey != sessionEval.sessionKey))
         ) {
             val hadLocked = registeredAccounts.any { it.lockedThisSession }
             registeredAccounts = registeredAccounts.map {
@@ -1635,6 +1641,8 @@ class ProtectorRepository(private val context: Context) {
                     sawManageAccountsScreen = false
                     verifiedAccountNumber = null
                     lastLoggedReadAccount = null
+                    multiAccountLastReadAccount = null
+                    lastLockedAccountPromptNumber = ""
                     multiAccountVerifyState = MultiAccountVerifyState.VERIFY
                 }
                 snapshot.detectedDrawerOpen -> {
@@ -1694,7 +1702,14 @@ class ProtectorRepository(private val context: Context) {
                     }
                 }
                 else -> {
-                    multiAccountVerifyState = MultiAccountVerifyState.VERIFY
+                    val lockedPromptMatched = lastLockedAccountPromptNumber.isNotBlank() &&
+                        registeredAccounts.any { it.accountNumber == lastLockedAccountPromptNumber && it.lockedThisSession }
+                    multiAccountVerifyState = if (lockedPromptMatched) {
+                        MultiAccountVerifyState.LOCKED
+                    } else {
+                        lastLockedAccountPromptNumber = ""
+                        MultiAccountVerifyState.VERIFY
+                    }
                 }
             }
         } else if (multiEnabled && allAccountsLockedBeforeEval) {
@@ -1715,9 +1730,34 @@ class ProtectorRepository(private val context: Context) {
             activeRules
         }
 
+        val switchedVerifiedAccount = multiEnabled &&
+            verifiedAccountNumber != null &&
+            verifiedAccountNumber != lastActiveVerifiedAccountForBalance
+        if (multiEnabled && verifiedAccountNumber != null) {
+            lastActiveVerifiedAccountForBalance = verifiedAccountNumber
+        } else if (!multiEnabled) {
+            lastActiveVerifiedAccountForBalance = null
+        }
+
+        val engineInputState = if (switchedVerifiedAccount) {
+            currentSessionState.copy(
+                hadOpenTradeSession = false,
+                lastKnownOpenPositions = 0,
+                lastKnownBalance = null,
+                knownPositionSignaturesCsv = "",
+                countdownActive = false,
+                countdownEndEpochMs = 0L,
+                countdownEndElapsedMs = 0L,
+                countdownBootCount = -1,
+                countdownTriggerPnl = null
+            )
+        } else {
+            currentSessionState
+        }
+
         val alarmAccountNumber = verifiedAccountNumber
         val result = DisciplineEngine.evaluate(
-            previous = currentSessionState,
+            previous = engineInputState,
             sessionEval = sessionEval,
             rules = effectiveRules,
             snapshot = snapshot,
@@ -1792,6 +1832,14 @@ class ProtectorRepository(private val context: Context) {
                 }
             }
         }
+        if (multiEnabled && !allAccountsLockedNow && verifiedAccountNumber == null && effectiveSessionState.isSessionLocked) {
+            effectiveSessionState = effectiveSessionState.copy(
+                isSessionLocked = false,
+                lockedUntilEpochMs = 0L,
+                lockedUntilLabel = "",
+                lockReason = ""
+            )
+        }
 
         if (!anchor.testingBypassEnabled && allowDisciplineMutation) {
             dao.upsertSessionState(effectiveSessionState)
@@ -1803,16 +1851,30 @@ class ProtectorRepository(private val context: Context) {
         if (result.triggerDrawdownAlarm && !anchor.testingBypassEnabled && allowDisciplineMutation) {
             AlertNotifier.triggerAlarmVibrationAndSound(context)
             if (multiEnabled && alarmAccountNumber != null) {
+                if (allAccountsLockedNow) {
+                    AlertNotifier.showDrawdownAlertNotification(
+                        context,
+                        "⚠️ Risk Limit Reached — MT5/MT4 Locked",
+                        "Account $alarmAccountNumber hit risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}). All registered accounts are now locked until ${sessionEval.nextSessionLabel}."
+                    )
+                } else {
+                    AlertNotifier.showDrawdownAlertNotification(
+                        context,
+                        "⚠️ Account $alarmAccountNumber Locked",
+                        "Risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}) reached — trading on this account is blocked for this session. Switch to an active account."
+                    )
+                }
+            } else if (effectiveSessionState.isSessionLocked) {
                 AlertNotifier.showDrawdownAlertNotification(
                     context,
-                    "Account $alarmAccountNumber Locked",
-                    "Risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}) reached — trading on this account is blocked for this session."
+                    "⚠️ Risk Limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}) Hit — MT5/MT4 Locked",
+                    "Trading is locked until ${effectiveSessionState.lockedUntilLabel.ifBlank { sessionEval.nextSessionLabel }}."
                 )
             } else {
                 AlertNotifier.showDrawdownAlertNotification(
                     context,
-                    "⚠️ PnL -$${String.format("%.0f", effectiveRules.propRiskUsd)} - MAKE SURE HARD SL IS PLACED",
-                    "Countdown started (${effectiveRules.countdownMinutes}:00). Timer will not cancel."
+                    "⚠️ Risk -$${String.format("%.0f", effectiveRules.propRiskUsd)} Hit — MT5/MT4 Will Lock",
+                    "Countdown started (${effectiveRules.countdownMinutes}:00). Place hard SL or close — MT5/MT4 locks when timer ends or trade closes."
                 )
             }
         }
@@ -1926,7 +1988,13 @@ class ProtectorRepository(private val context: Context) {
                 when (multiAccountVerifyState) {
                     MultiAccountVerifyState.LOCKED -> {
                         val acctLabel = lastLockedAccountPromptNumber.ifBlank { multiAccountLastReadAccount.orEmpty() }
-                        val msg = "$acctLabel locked this session. Tap Manage accounts and switch account."
+                        val lockedAcc = registeredAccounts.find { it.accountNumber == acctLabel }
+                        val reasonDetail = lockedAcc?.lockReason?.takeIf { it.isNotBlank() }
+                        val msg = if (reasonDetail != null) {
+                            "$acctLabel locked this session ($reasonDetail). Tap ☰ -> Manage accounts to switch."
+                        } else {
+                            "$acctLabel locked this session. Tap Manage accounts and switch account."
+                        }
                         multiOverlaySpec = MultiAccountOverlaySpec(
                             state = MultiAccountVerifyState.LOCKED,
                             accountNumber = acctLabel,
@@ -1936,7 +2004,7 @@ class ProtectorRepository(private val context: Context) {
                         )
                         OverlayDecision(
                             type = OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH,
-                            title = "Account Locked",
+                            title = "⚠️ Account $acctLabel Locked",
                             message = msg,
                             secondaryText = "Only ☰ and Manage accounts are allowed."
                         )
@@ -2024,6 +2092,7 @@ class ProtectorRepository(private val context: Context) {
             multiEnabled && verifiedAccountNumber == null -> "Verify MT5 account via ☰ drawer"
             !snapshot.isTradeTabDetected -> UNKNOWN_MT5_TEXT
             !snapshot.hasAccountData -> UNKNOWN_MT5_TEXT
+            multiEnabled && verifiedAccountNumber != null -> "Reading MT5 Trade tab (Acct $verifiedAccountNumber)"
             else -> "Reading MT5 Trade tab"
         }
 

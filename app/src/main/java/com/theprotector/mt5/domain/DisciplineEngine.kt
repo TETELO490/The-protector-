@@ -253,6 +253,7 @@ object DisciplineEngine {
                 val shouldFullLockOnClose = !state.isSessionLocked && (
                     (rules.propFirmModeEnabled && mode == AccountMode.PROP_FIRM) ||
                         state.isMonitorLockActive ||
+                        state.countdownActive ||
                         sessionEval.sessionType == SessionType.CLOSED
                     )
                 if (shouldFullLockOnClose) {
@@ -291,16 +292,17 @@ object DisciplineEngine {
             state = state.copy(lastKnownOpenPositions = currentPositionsCount)
         }
 
-        // 5. Account / -$20 Risk Limit Rule
+        // 5. Account / Risk Limit Rule
         val riskLimit = abs(rules.propRiskUsd)
         val singlePosBreach = snapshot.positions.any { (it.profit ?: 0.0) <= -riskLimit }
         val totalPnlBreach = currentPnl != null && currentPnl <= -riskLimit
         val tradeCountDecreasedNow = tradeTabConfirmed && currentPositionsCount != null &&
             currentPositionsCount < previous.lastKnownOpenPositions
-        val realisedLossBreach = tradeCountDecreasedNow &&
+        val realisedLossBreach = tradeTabConfirmed &&
             prevBalance != null &&
             currentBalance != null &&
-            (prevBalance - currentBalance) >= riskLimit
+            (prevBalance - currentBalance) >= riskLimit &&
+            (tradeCountDecreasedNow || previous.hadOpenTradeSession || previous.lastKnownOpenPositions > 0)
 
         if (lockImmediatelyOnRiskBreach) {
             if (tradeTabConfirmed && !state.isSessionLocked && (totalPnlBreach || singlePosBreach || realisedLossBreach)) {
@@ -336,26 +338,54 @@ object DisciplineEngine {
                     "LOCK" to "Account risk limit reached (-$$formattedLimit | hit $formattedTrigger) -> Blocking trading on this account until $untilLabel"
                 )
             }
-        } else if (tradeTabConfirmed && !state.isSessionLocked && !state.countdownActive &&
-            !state.isMonitorLockActive && (totalPnlBreach || singlePosBreach)
-        ) {
-            val triggerPnl = if (totalPnlBreach) {
-                currentPnl
-            } else {
-                snapshot.positions.mapNotNull { it.profit }.minOrNull()
+        } else if (tradeTabConfirmed && !state.isSessionLocked) {
+            if (realisedLossBreach) {
+                val lossDelta = -(prevBalance!! - currentBalance!!)
+                val (untilMs, untilLabel) = if (sessionEval.sessionType == SessionType.CLOSED) {
+                    sessionEval.nextSessionEpochMs to sessionEval.nextSessionLabel
+                } else {
+                    SessionClock.nextSessionFromSpecific(
+                        sessionEval.currentEpochMs,
+                        sessionEval.sessionType,
+                        rules
+                    )
+                }
+                val formattedLimit = String.format(Locale.US, "%.2f", riskLimit)
+                val formattedTrigger = String.format(Locale.US, "$%.2f", lossDelta)
+                state = state.copy(
+                    isSessionLocked = true,
+                    lockedUntilEpochMs = untilMs,
+                    lockedUntilLabel = untilLabel,
+                    lockReason = "Risk limit reached (-$$formattedLimit | hit $formattedTrigger) — trade closed at loss",
+                    isMonitorLockActive = false,
+                    countdownActive = false,
+                    countdownEndEpochMs = 0L,
+                    countdownEndElapsedMs = 0L,
+                    countdownTriggerPnl = lossDelta
+                )
+                triggerAlarm = true
+                logs.add(
+                    "LOCK" to "Risk limit reached (-$$formattedLimit | hit $formattedTrigger) -> MT5/MT4 locked until $untilLabel"
+                )
+            } else if (!state.countdownActive && !state.isMonitorLockActive && (totalPnlBreach || singlePosBreach)) {
+                val triggerPnl = if (totalPnlBreach) {
+                    currentPnl
+                } else {
+                    snapshot.positions.mapNotNull { it.profit }.minOrNull()
+                }
+                val durationMs = rules.countdownMinutes.coerceAtLeast(1) * 60_000L
+                state = state.copy(
+                    countdownActive = true,
+                    countdownEndEpochMs = sessionEval.currentEpochMs + durationMs,
+                    countdownEndElapsedMs = nowElapsedMs + durationMs,
+                    countdownBootCount = bootCount,
+                    countdownTriggerPnl = triggerPnl
+                )
+                triggerAlarm = true
+                logs.add(
+                    "ALERT" to "Risk -$riskLimit breached (${triggerPnl?.let { String.format("$%.2f", it) } ?: "N/A"}) -> ${rules.countdownMinutes}:00 lock warning countdown started"
+                )
             }
-            val durationMs = rules.countdownMinutes.coerceAtLeast(1) * 60_000L
-            state = state.copy(
-                countdownActive = true,
-                countdownEndEpochMs = sessionEval.currentEpochMs + durationMs,
-                countdownEndElapsedMs = nowElapsedMs + durationMs,
-                countdownBootCount = bootCount,
-                countdownTriggerPnl = triggerPnl
-            )
-            triggerAlarm = true
-            logs.add(
-                "ALERT" to "PnL breached -$$riskLimit (${triggerPnl?.let { String.format("$%.2f", it) } ?: "N/A"}) -> ${rules.countdownMinutes}:00 countdown started"
-            )
         }
 
         // Compute remaining countdown seconds using monotonic clock when on same boot
@@ -521,16 +551,16 @@ object DisciplineEngine {
             }
         }
 
-        // Active -$20 drawdown countdown banner (NON-blocking so user can set SL or close)
+        // Active drawdown countdown banner (NON-blocking so user can set SL or close)
         if (state.countdownActive) {
             val riskText = String.format("%.0f", abs(rules.propRiskUsd))
             val pnlReadout = state.countdownTriggerPnl?.let {
-                "Triggered at $${String.format("%.2f", it)}"
-            } ?: "Rule limit: -$$riskText"
+                "Hit $${String.format("%.2f", it)}"
+            } ?: "Limit: -$$riskText"
             return OverlayDecision(
                 type = OverlayType.COUNTDOWN_BANNER,
-                title = "⚠️ PnL -$$riskText - MAKE SURE HARD SL IS PLACED",
-                message = pnlReadout,
+                title = "⚠️ Risk -$$riskText Hit — MT5/MT4 Will Lock",
+                message = "$pnlReadout • Locks when timer ends or trade closes",
                 secondaryText = "Timer cannot be cancelled",
                 countdownRemainingSeconds = countdownRemainingSec
             )

@@ -179,10 +179,10 @@ class OverlayController(
         val defaultBtnW = dp(56)
         val defaultBtnH = dp(56)
         val h1 = spec.hamburgerHole?.takeIf { it.isValid }?.let { raw ->
-            val left = raw.left.coerceIn(0, dp(24))
-            val top = raw.top.coerceIn(0, (statusBarH + dp(24)).coerceAtLeast(dp(48)))
-            val right = raw.right.coerceIn(left + dp(40), (left + dp(72)).coerceAtMost(screenW / 4))
-            val bottom = raw.bottom.coerceIn(top + dp(40), (top + dp(72)).coerceAtMost(screenH / 5))
+            val left = (raw.left - dp(2)).coerceIn(0, dp(24))
+            val top = (raw.top - dp(2)).coerceIn(0, (statusBarH + dp(24)).coerceAtLeast(dp(48)))
+            val right = (raw.right + dp(2)).coerceIn(left + dp(44), (left + dp(76)).coerceAtMost(screenW / 4))
+            val bottom = (raw.bottom + dp(2)).coerceIn(top + dp(44), (top + dp(76)).coerceAtMost(screenH / 5))
             TouchHoleRect(left, top, right, bottom)
         } ?: TouchHoleRect(0, statusBarH, defaultBtnW, statusBarH + defaultBtnH)
 
@@ -190,10 +190,10 @@ class OverlayController(
             spec.state == MultiAccountVerifyState.UNREGISTERED
         val h2 = if (allowManageHole) {
             spec.manageAccountsHole?.takeIf { it.isValid }?.let { raw ->
-                val top = raw.top.coerceIn(h1.bottom + dp(8), screenH - dp(40))
-                val bottom = raw.bottom.coerceIn(top + dp(36), (top + dp(72)).coerceAtMost(screenH))
-                val left = raw.left.coerceIn(0, screenW / 2)
-                val right = raw.right.coerceIn(left + dp(120), (screenW * 0.85f).toInt())
+                val top = raw.top.coerceIn(h1.bottom + dp(4), screenH - dp(40))
+                val bottom = raw.bottom.coerceIn(top + dp(40), (top + dp(80)).coerceAtMost(screenH))
+                val left = 0
+                val right = maxOf(raw.right + dp(24), (screenW * 0.78f).toInt()).coerceAtMost((screenW * 0.85f).toInt())
                 TouchHoleRect(left, top, right, bottom)
             }
         } else {
