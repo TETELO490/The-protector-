@@ -434,8 +434,7 @@ object Mt5ScreenParser {
             } ?: continue
 
             // Case-insensitive remainder extraction when label & amount share one TextView (e.g. "Balance: 1 250.00")
-            val remainder = tokens[i]
-                .substringAfter(matchedLabel, "", ignoreCase = true)
+            val remainder = substringAfterIgnoreCase(tokens[i], matchedLabel)
                 .removePrefix(":")
                 .trim()
             if (remainder.isNotEmpty()) {
@@ -469,7 +468,7 @@ object Mt5ScreenParser {
             }
             // Combined "Trade -21.40 USD" node
             if (lower.contains("trade")) {
-                val afterTrade = t.substringAfter("trade", "", ignoreCase = true).trim()
+                val afterTrade = substringAfterIgnoreCase(t, "trade").trim()
                 if (afterTrade.isNotEmpty() && pureMoneyRegex.matches(afterTrade)) {
                     val parsed = parseMoney(afterTrade)
                     if (parsed != null) return parsed to afterTrade
@@ -645,5 +644,10 @@ object Mt5ScreenParser {
         }
         val value = normalized.toDoubleOrNull() ?: return null
         return if (isAccountingNeg && value > 0.0) -value else value
+    }
+
+    private fun substringAfterIgnoreCase(source: String, delimiter: String): String {
+        val idx = source.indexOf(delimiter, ignoreCase = true)
+        return if (idx >= 0) source.substring(idx + delimiter.length) else ""
     }
 }
