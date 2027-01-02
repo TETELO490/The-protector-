@@ -68,6 +68,45 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
             fontFamily = FontFamily.Monospace
         )
 
+        if (state.testingBypassEnabled || !state.permissions.overlayGranted || !state.permissions.accessibilityEnabled) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = DangerRed.copy(alpha = 0.16f)),
+                border = BorderStroke(1.dp, DangerRed)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "ENFORCEMENT PAUSED / INCOMPLETE",
+                        color = DangerRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (state.testingBypassEnabled) {
+                        Text(
+                            "• TEST BYPASS is ON — alarms, countdown warnings, and MT5/MT4 locks are PAUSED. Tap Clear at the top bar to test real warnings/locks.",
+                            color = TextPrimary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (!state.permissions.overlayGranted) {
+                        Text(
+                            "• Display Over Other Apps permission is OFF — countdown banner and lock screens cannot appear over MT5/MT4.",
+                            color = TextPrimary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (!state.permissions.accessibilityEnabled) {
+                        Text(
+                            "• Accessibility Service is OFF — cannot read live MT5/MT4 trades.",
+                            color = TextPrimary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
@@ -76,6 +115,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 InfoRow("MT5 Installed", if (mt5Installed) "YES" else "NO", if (mt5Installed) SafeGreen else DangerRed)
+                InfoRow("Overlay Permission", if (state.permissions.overlayGranted) "YES" else "OFF", if (state.permissions.overlayGranted) SafeGreen else DangerRed)
                 InfoRow("MT5 Foreground", if (snap.isMt5Foreground) "YES" else "NO", if (snap.isMt5Foreground) SafeGreen else TextSecondary)
                 InfoRow("Trade Tab Detected", if (snap.isTradeTabDetected) "YES" else "NO", if (snap.isTradeTabDetected) SafeGreen else EmberAmber)
                 InfoRow("New Order Screen", if (snap.isNewOrderScreenDetected) "DETECTED" else "NO", if (snap.isNewOrderScreenDetected) DangerRed else TextSecondary)

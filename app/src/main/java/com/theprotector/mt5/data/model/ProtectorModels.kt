@@ -90,12 +90,12 @@ data class AppLockState(
 )
 
 enum class BypassRequestType(val label: String, val description: String) {
-    UNINSTALL("Allow Deactivate / Uninstall", "Blocks Device Admin deactivation, App Info, Uninstall dialog & Accessibility disable. Opens a 30-min window 24h after Save."),
-    DISABLE_ACCESSIBILITY("Accessibility Disable Protection", "Blocks turning off Protector Accessibility Service in Settings. Opens a 30-min window 24h after Save."),
-    FORCE_STOP("Force Stop Protection", "Blocks App Info Force Stop / Disable for The Protector. Opens a 30-min window 24h after Save."),
-    CLEAR_DATA("Clear Data / Storage Protection", "Blocks App Info Clear Storage / Clear Data for The Protector. Opens a 30-min window 24h after Save."),
-    SESSION_TIMES("Session Times", "London and New York session windows (applies 24h after Save)."),
-    TIME_CHANGE("Time-Change Lock Review", "Clears manual clock-tamper lock automatically 24h after Save.")
+    UNINSTALL("Allow Deactivate / Uninstall", "Blocks Device Admin deactivation, App Info, Uninstall dialog & Accessibility disable. Applies immediately when allowed."),
+    DISABLE_ACCESSIBILITY("Accessibility Disable Protection", "Blocks turning off Protector Accessibility Service in Settings. Applies immediately when allowed."),
+    FORCE_STOP("Force Stop Protection", "Blocks App Info Force Stop / Disable for The Protector. Applies immediately when allowed."),
+    CLEAR_DATA("Clear Data / Storage Protection", "Blocks App Info Clear Storage / Clear Data for The Protector. Applies immediately when allowed."),
+    SESSION_TIMES("Session Times", "London and New York session windows (applies immediately on Save)."),
+    TIME_CHANGE("Time-Change Lock Review", "Clears manual clock-tamper lock immediately.")
 }
 
 val GUARD_CONTROL_TYPES: List<BypassRequestType> = listOf(

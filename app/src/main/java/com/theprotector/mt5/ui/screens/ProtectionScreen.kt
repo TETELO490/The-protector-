@@ -35,6 +35,7 @@ import com.theprotector.mt5.data.model.BypassRequestType
 import com.theprotector.mt5.data.model.GUARD_CONTROL_TYPES
 import com.theprotector.mt5.data.model.GuardControlState
 import com.theprotector.mt5.data.model.ProtectorUiState
+import com.theprotector.mt5.data.repository.ProtectorRepository
 import com.theprotector.mt5.domain.SessionClock
 import com.theprotector.mt5.license.SubscriptionState
 import com.theprotector.mt5.ui.theme.BorderSubtle
@@ -56,14 +57,11 @@ fun ProtectionScreen(
     onOpenPermissions: () -> Unit,
     onSyncNetworkTime: ((Boolean) -> Unit) -> Unit,
     onSaveGuardProtection: (BypassRequestType, Boolean, (Boolean, String) -> Unit) -> Unit,
-    onCancelPendingGuardProtection: (BypassRequestType) -> Unit,
-    onSetTestingBypass: (Boolean) -> Unit,
-    onApplyAllPendingNow: ((String) -> Unit) -> Unit
+    onCancelPendingGuardProtection: (BypassRequestType) -> Unit
 ) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
     var syncFeedback by remember { mutableStateOf("") }
-    var bypassFeedback by remember { mutableStateOf("") }
     var lastGuardFeedback by remember { mutableStateOf<Map<BypassRequestType, String>>(emptyMap()) }
 
     Column(
@@ -80,85 +78,14 @@ fun ProtectionScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "No unlock windows and no confirmation step. Turning protection ON applies immediately. Saving protection OFF starts a 24-hour countdown and applies automatically when it hits 00:00:00.",
+            text = if (ProtectorRepository.TESTING_EASY_UNINSTALL_MODE) {
+                "Anti-Uninstall & Settings locks are PAUSED for testing — you can uninstall The Protector like a normal app anytime. All MT5/MT4 trading protection runs at full strength."
+            } else {
+                "All Guard protections and uninstall permissions apply immediately when toggled. Turn Allow Deactivate / Uninstall ON/Allowed anytime to disable Device Admin and uninstall without waiting."
+            },
             color = TextSecondary,
             fontSize = 12.sp
         )
-
-        // Temporary Testing Bypass (Default OFF — easy to clear or remove later)
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = if (state.testingBypassEnabled) Color(0xFF211A0E) else SurfaceCard
-            ),
-            border = BorderStroke(
-                1.dp,
-                if (state.testingBypassEnabled) EmberAmber else EmberAmber.copy(alpha = 0.45f)
-            )
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("TEMPORARY TESTING BYPASS", color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = if (state.testingBypassEnabled) "ACTIVE (LOGS PAUSED)" else "OFF (PROTECTED)",
-                        color = if (state.testingBypassEnabled) EmberAmber else SafeGreen,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Text(
-                    text = if (state.testingBypassEnabled) {
-                        "ACTIVE — All Guard event logs are paused, MT5/MT4 overlays, locks, and setup gates are bypassed, and pending changes can be applied immediately. Admin app approval is still required. Clear this bypass when done testing."
-                    } else {
-                        "OFF — Real protection and Guard logging are active. Turn this ON only while testing to pause all logging and bypass locks, overlays, and setup gates. Admin app approval is always required."
-                    },
-                    color = TextSecondary,
-                    fontSize = 11.sp
-                )
-                if (state.testingBypassEnabled) {
-                    Button(
-                        onClick = {
-                            onSetTestingBypass(false)
-                            bypassFeedback = "Testing bypass cleared — full protection and logging restored."
-                        },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SafeGreen)
-                    ) {
-                        Text("CLEAR BYPASS & RESTORE PROTECTION", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Button(
-                        onClick = {
-                            onApplyAllPendingNow { msg ->
-                                bypassFeedback = msg
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = EmberAmber)
-                    ) {
-                        Text("APPLY ALL PENDING CHANGES NOW", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = {
-                            onSetTestingBypass(true)
-                            bypassFeedback = "Testing bypass enabled — no new events will be logged until cleared."
-                        },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, EmberAmber)
-                    ) {
-                        Text("ENABLE TESTING BYPASS", color = EmberAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-                if (bypassFeedback.isNotBlank()) {
-                    Text(text = bypassFeedback, color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-        }
 
         // Subscription Status card
         Card(
@@ -208,7 +135,19 @@ fun ProtectionScreen(
                 Text("SECURITY & TIME INTEGRITY", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 InfoRow("Accessibility Service", if (state.permissions.accessibilityEnabled) "ON" else "OFF", if (state.permissions.accessibilityEnabled) SafeGreen else DangerRed)
                 InfoRow("Overlay Permission", if (state.permissions.overlayGranted) "ON" else "OFF", if (state.permissions.overlayGranted) SafeGreen else DangerRed)
-                InfoRow("Device Admin", if (state.permissions.deviceAdminEnabled) "ACTIVE" else "OFF", if (state.permissions.deviceAdminEnabled) SafeGreen else EmberAmber)
+                InfoRow(
+                    "Device Admin",
+                    when {
+                        ProtectorRepository.TESTING_EASY_UNINSTALL_MODE -> "PAUSED (Normal Uninstall)"
+                        state.permissions.deviceAdminEnabled -> "ACTIVE"
+                        else -> "OFF"
+                    },
+                    when {
+                        ProtectorRepository.TESTING_EASY_UNINSTALL_MODE -> EmberAmber
+                        state.permissions.deviceAdminEnabled -> SafeGreen
+                        else -> EmberAmber
+                    }
+                )
                 InfoRow("Network UTC Time", if (state.timeIntegrity.networkTimeSynced) state.timeIntegrity.networkSource else "Not synced", if (state.timeIntegrity.networkTimeSynced) SafeGreen else EmberAmber)
                 InfoRow("Clock Integrity", if (state.timeIntegrity.tamperDetected) "TAMPER LOCKED" else "VERIFIED", if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen)
                 if (state.timeIntegrity.tamperDetected && state.timeIntegrity.lastReason.isNotBlank()) {
@@ -243,10 +182,14 @@ fun ProtectionScreen(
             }
         }
 
-        // Tier 1 Protection Controls (direct Save -> auto-apply 24h after Save)
+        // Guard Protection Controls
         Text(
-            text = "TIER 1 PROTECTION CONTROLS (AUTO-APPLIES 24H AFTER SAVE)",
-            color = DangerRed,
+            text = if (ProtectorRepository.TESTING_EASY_UNINSTALL_MODE) {
+                "GUARD PROTECTION CONTROLS (ANTI-UNINSTALL PAUSED FOR TESTING)"
+            } else {
+                "GUARD PROTECTION CONTROLS (APPLIES IMMEDIATELY)"
+            },
+            color = if (ProtectorRepository.TESTING_EASY_UNINSTALL_MODE) EmberAmber else DangerRed,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold
         )
@@ -254,15 +197,17 @@ fun ProtectionScreen(
         GUARD_CONTROL_TYPES.forEach { type ->
             val ctrl = state.guardControls[type] ?: GuardControlState(type = type, active = true)
             val isTimeChange = type == BypassRequestType.TIME_CHANGE
-            val windowOpen = !isTimeChange && ctrl.isAllowedWindowOpen
+            val pausedForTesting = ProtectorRepository.TESTING_EASY_UNINSTALL_MODE && !isTimeChange
+            val windowOpen = !pausedForTesting && !isTimeChange && ctrl.isAllowedWindowOpen
             val activeLabel = when {
                 isTimeChange -> if (state.timeIntegrity.tamperDetected) "LOCKED" else "VERIFIED"
-                windowOpen -> "Allowed (30-min window)"
-                ctrl.active -> "Blocked"
-                else -> "Allowed"
+                pausedForTesting -> "Paused for Testing (Normal uninstall enabled)"
+                !ctrl.active -> "Allowed (ready to uninstall/change)"
+                else -> "Blocked"
             }
             val activeColor = when {
                 isTimeChange -> if (state.timeIntegrity.tamperDetected) DangerRed else SafeGreen
+                pausedForTesting -> EmberAmber
                 windowOpen -> EmberAmber
                 ctrl.active -> SafeGreen
                 else -> TextSecondary
@@ -276,7 +221,7 @@ fun ProtectionScreen(
                     1.dp,
                     when {
                         windowOpen -> DangerRed
-                        ctrl.pendingOff -> EmberAmber
+                        !pausedForTesting && ctrl.pendingOff -> EmberAmber
                         else -> BorderSubtle
                     }
                 )
@@ -286,7 +231,7 @@ fun ProtectionScreen(
                     Text(type.description, color = TextSecondary, fontSize = 11.sp)
                     Text("Active: $activeLabel", color = activeColor, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
 
-                    if (windowOpen) {
+                    if (!pausedForTesting && windowOpen) {
                         Text(
                             text = "Window closes automatically at: ${ctrl.windowExpiresLabelSast} (${SessionClock.formatCountdown(ctrl.windowRemainingSeconds)} left)",
                             color = DangerRed,
@@ -296,7 +241,7 @@ fun ProtectionScreen(
                         )
                     }
 
-                    if (ctrl.pendingOff) {
+                    if (!pausedForTesting && ctrl.pendingOff) {
                         Text(
                             text = "Active: $activeLabel | Pending: ${if (isTimeChange) "CLEARED" else "Allowed"} | Applies: ${ctrl.appliesLabelSast} (${SessionClock.formatCountdown(ctrl.remainingSeconds)} left)",
                             color = EmberAmber,
@@ -320,7 +265,7 @@ fun ProtectionScreen(
                         Text(msg, color = EmberAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
 
-                    if (!isTimeChange && !ctrl.active) {
+                    if (!pausedForTesting && !isTimeChange && !ctrl.active) {
                         Button(
                             onClick = {
                                 onSaveGuardProtection(type, true) { _, msg ->
@@ -335,7 +280,7 @@ fun ProtectionScreen(
                         }
                     }
 
-                    if ((!isTimeChange && ctrl.active) || (isTimeChange && state.timeIntegrity.tamperDetected)) {
+                    if ((!pausedForTesting && !isTimeChange && ctrl.active) || (isTimeChange && state.timeIntegrity.tamperDetected)) {
                         Button(
                             onClick = {
                                 onSaveGuardProtection(type, false) { _, msg ->
@@ -348,9 +293,8 @@ fun ProtectionScreen(
                         ) {
                             Text(
                                 text = when {
-                                    ctrl.pendingOff -> "SAVE & RESTART 24H TIMER"
-                                    isTimeChange -> "SAVE CLEAR TAMPER LOCK (+24H)"
-                                    else -> "SAVE / REQUEST ALLOW (+24H)"
+                                    isTimeChange -> "CLEAR TAMPER LOCK NOW"
+                                    else -> "ALLOW IMMEDIATELY"
                                 },
                                 color = Color.White,
                                 fontSize = 12.sp,
@@ -359,7 +303,7 @@ fun ProtectionScreen(
                         }
                     }
 
-                    if (type == BypassRequestType.UNINSTALL && !ctrl.active) {
+                    if (!pausedForTesting && type == BypassRequestType.UNINSTALL && !ctrl.active) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { PermissionChecker.removeDeviceAdmin(context) },

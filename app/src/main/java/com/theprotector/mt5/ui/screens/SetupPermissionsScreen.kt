@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.theprotector.mt5.data.model.PermissionStatus
+import com.theprotector.mt5.data.repository.ProtectorRepository
 import com.theprotector.mt5.ui.theme.BorderSubtle
 import com.theprotector.mt5.ui.theme.DangerRed
 import com.theprotector.mt5.ui.theme.EmberAmber
@@ -134,14 +135,25 @@ fun SetupPermissionsScreen(
             }
         )
 
-        PermissionRowCard(
-            title = "5. Device Admin",
-            subtitle = "Makes uninstalling harder while discipline protection and the 24-hour timer are active.",
-            enabled = permissions.deviceAdminEnabled,
-            required = false,
-            buttonLabel = "Enable Device Admin",
-            onClick = { PermissionChecker.openDeviceAdminActivation(context) }
-        )
+        if (ProtectorRepository.TESTING_EASY_UNINSTALL_MODE) {
+            PermissionRowCard(
+                title = "5. Device Admin (Paused for Testing)",
+                subtitle = "Skipped during testing so you can uninstall The Protector like a normal app anytime.",
+                enabled = true,
+                required = false,
+                buttonLabel = null,
+                onClick = {}
+            )
+        } else {
+            PermissionRowCard(
+                title = "5. Device Admin",
+                subtitle = "Prevents accidental uninstall while Guard protection is active.",
+                enabled = permissions.deviceAdminEnabled,
+                required = false,
+                buttonLabel = "Enable Device Admin",
+                onClick = { PermissionChecker.openDeviceAdminActivation(context) }
+            )
+        }
 
         PermissionRowCard(
             title = "6. Ignore Battery Optimization",

@@ -43,15 +43,15 @@ object Mt5ScreenParser {
             return Mt5Snapshot(isMt5Foreground = true, lastUpdatedEpochMs = nowEpochMs, source = "EMPTY_ROOT")
         }
 
-        val tokens = mutableListOf<String>()
-        val contentDescs = mutableListOf<String>()
-        val entries = mutableListOf<NodeEntry>()
-        collectText(rootNode, tokens, contentDescs, entries, depth = 0)
-
         val rootRect = Rect()
         rootNode.getBoundsInScreen(rootRect)
         val screenW = rootRect.width().takeIf { it > 0 } ?: 1080
         val screenH = rootRect.height().takeIf { it > 0 } ?: 2400
+
+        val tokens = mutableListOf<String>()
+        val contentDescs = mutableListOf<String>()
+        val entries = mutableListOf<NodeEntry>()
+        collectText(rootNode, tokens, contentDescs, entries, depth = 0, screenH = screenH)
 
         val allLower = (tokens + contentDescs).map { it.lowercase() }
         val isManageAccountsScreen = detectManageAccountsScreen(allLower)
@@ -64,17 +64,22 @@ object Mt5ScreenParser {
         val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens, contentDescs) else null
 
         if (!isTradeTab) {
+            val bottomNavPnl = extractBottomNavFloatingPnl(tokens, contentDescs, entries, screenW, screenH)
             return Mt5Snapshot(
                 isMt5Foreground = true,
                 isTradeTabDetected = false,
                 isNewOrderScreenDetected = isNewOrderScreen,
                 isChartOrOtherTab = true,
+                floatingPnl = bottomNavPnl?.first,
+                floatingPnlText = bottomNavPnl?.second,
+                detectedPositionCount = if (bottomNavPnl != null) 1 else null,
                 rawNodeCount = tokens.size,
                 lastUpdatedEpochMs = nowEpochMs,
                 source = when {
                     isManageAccountsScreen -> "ACCESSIBILITY_MANAGE_ACCOUNTS"
                     isDrawerOpen -> "ACCESSIBILITY_DRAWER"
                     isNewOrderScreen -> "ACCESSIBILITY_NEW_ORDER"
+                    bottomNavPnl != null -> "ACCESSIBILITY_BOTTOM_NAV_PNL"
                     else -> "ACCESSIBILITY_NON_TRADE_TAB"
                 },
                 detectedDrawerOpen = isDrawerOpen,
@@ -165,17 +170,24 @@ object Mt5ScreenParser {
         tokens: MutableList<String>,
         contentDescs: MutableList<String>,
         entries: MutableList<NodeEntry>,
-        depth: Int
+        depth: Int,
+        screenH: Int
     ) {
         if (depth > 35 || tokens.size > 1200) return
 
         val text = node.text?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
         val desc = node.contentDescription?.toString()?.trim()?.let { normalizeText(it) }.orEmpty()
+        val cls = node.className?.toString().orEmpty()
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val inBottomNav = rect.top >= (screenH * 0.80f).toInt() && rect.width() > 0 && rect.height() > 0
+
         if (text.isNotEmpty()) {
             tokens.add(text)
         } else if (desc.isNotEmpty()) {
             val dLower = desc.lowercase()
             if (pureMoneyRegex.matches(desc) ||
+                inBottomNav ||
                 dLower.startsWith("balance") ||
                 dLower.startsWith("equity") ||
                 dLower.startsWith("margin") ||
@@ -184,6 +196,10 @@ object Mt5ScreenParser {
                 dLower.startsWith("positions") ||
                 dLower.startsWith("profit") ||
                 dLower.startsWith("p/l") ||
+                dLower == "quotes" ||
+                dLower == "charts" ||
+                dLower == "history" ||
+                dLower == "messages" ||
                 dLower.contains("manage accounts") ||
                 sideLotsOnlyRegex.containsMatchIn(desc)
             ) {
@@ -193,9 +209,6 @@ object Mt5ScreenParser {
         if (desc.isNotEmpty()) {
             contentDescs.add(desc)
         }
-        val cls = node.className?.toString().orEmpty()
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
         if (rect.width() > 0 && rect.height() > 0 && (text.isNotEmpty() || desc.isNotEmpty() || cls.endsWith("ImageButton") || cls.endsWith("ImageView"))) {
             entries.add(
                 NodeEntry(
@@ -211,7 +224,7 @@ object Mt5ScreenParser {
         for (i in 0 until count) {
             val child = node.getChild(i) ?: continue
             try {
-                collectText(child, tokens, contentDescs, entries, depth + 1)
+                collectText(child, tokens, contentDescs, entries, depth + 1, screenH)
             } finally {
                 @Suppress("DEPRECATION")
                 child.recycle()
@@ -404,15 +417,92 @@ object Mt5ScreenParser {
 
     private fun detectTradeTab(allLower: List<String>, isNewOrder: Boolean, tokens: List<String>): Boolean {
         if (isNewOrder) return false
-        val hasBalance = allLower.any { it.startsWith("balance") }
         val hasEquity = allLower.any { it.startsWith("equity") }
         val hasFreeMargin = allLower.any { it.contains("free margin") }
+        // Explicitly reject MT5 History tab ("History" + "Deposit:" / "Deals"), which also shows "Positions" and "Balance:"
+        val isHistoryTab = !hasEquity && !hasFreeMargin && (
+            allLower.any { it == "deals" || it.startsWith("deposit") } ||
+                (allLower.any { it == "history" } && allLower.any { it == "orders" })
+            )
+        if (isHistoryTab) return false
+
+        val hasBalance = allLower.any { it.startsWith("balance") }
+        val hasMargin = allLower.any { it.startsWith("margin") && !it.contains("free") && !it.contains("level") }
         val hasPositions = hasPositionsHeader(allLower)
-        if ((hasBalance && hasEquity) || (hasEquity && hasFreeMargin) || (hasBalance && hasPositions)) {
+        if ((hasBalance && hasEquity) || (hasEquity && hasFreeMargin) || (hasBalance && hasMargin && hasPositions)) {
             return true
         }
-        // If user scrolled slightly down in Positions, Balance/Equity can scroll off while Positions + order rows remain visible
+        // If user scrolled slightly down in Positions on the Trade tab, Balance/Equity can scroll off while Positions + order rows remain visible
         return hasPositions && tokens.any { sideLotsOnlyRegex.containsMatchIn(it) }
+    }
+
+    /**
+     * Extracts live floating PnL from MT5's bottom navigation bar (the 3rd tab pill between Charts and History),
+     * visible even when user is trading on Charts, Quotes, History, or Messages tabs.
+     */
+    private fun extractBottomNavFloatingPnl(
+        tokens: List<String>,
+        contentDescs: List<String>,
+        entries: List<NodeEntry>,
+        screenW: Int,
+        screenH: Int
+    ): Pair<Double, String>? {
+        val navTopThreshold = (screenH * 0.80f).toInt()
+        val chartsNode = entries.lastOrNull {
+            val l = it.text.ifBlank { it.desc }.lowercase()
+            l == "charts" && it.rect.top >= navTopThreshold
+        }
+        val historyNode = entries.lastOrNull {
+            val l = it.text.ifBlank { it.desc }.lowercase()
+            l == "history" && it.rect.top >= navTopThreshold
+        }
+        val minCenterX = chartsNode?.rect?.right ?: (screenW * 0.36f).toInt()
+        val maxCenterX = historyNode?.rect?.left ?: (screenW * 0.66f).toInt()
+
+        // 1. Positional scan inside the Trade bottom-nav pill bounds
+        for (entry in entries) {
+            if (entry.rect.top < navTopThreshold) continue
+            val centerX = (entry.rect.left + entry.rect.right) / 2
+            if (centerX !in minCenterX..maxCenterX) continue
+            val raw = entry.text.ifBlank { entry.desc }.trim()
+            if (raw.isEmpty() || raw.equals("trade", ignoreCase = true)) continue
+            val afterTrade = if (raw.lowercase().startsWith("trade")) {
+                substringAfterIgnoreCase(raw, "trade").trim()
+            } else {
+                raw
+            }
+            if (afterTrade.isNotEmpty() &&
+                (signedMoneyWithDecimalRegex.matches(afterTrade) ||
+                    (pureMoneyRegex.matches(afterTrade) && (afterTrade.contains('.') || afterTrade.contains(','))))
+            ) {
+                val parsed = parseMoney(afterTrade)
+                if (parsed != null) return parsed to afterTrade
+            }
+        }
+
+        // 2. Fallback scan between "Charts" and "History" tokens/descriptions
+        val combined = tokens + contentDescs
+        val chartsIdx = combined.indexOfLast { it.equals("charts", ignoreCase = true) }
+        val historyIdx = combined.indexOfLast { it.equals("history", ignoreCase = true) }
+        if (chartsIdx >= 0 && historyIdx > chartsIdx + 1 && historyIdx - chartsIdx <= 5) {
+            for (k in chartsIdx + 1 until historyIdx) {
+                val cand = combined[k].trim()
+                if (cand.equals("trade", ignoreCase = true)) continue
+                val afterTrade = if (cand.lowercase().startsWith("trade")) {
+                    substringAfterIgnoreCase(cand, "trade").trim()
+                } else {
+                    cand
+                }
+                if (afterTrade.isNotEmpty() &&
+                    (signedMoneyWithDecimalRegex.matches(afterTrade) ||
+                        (pureMoneyRegex.matches(afterTrade) && (afterTrade.contains('.') || afterTrade.contains(','))))
+                ) {
+                    val parsed = parseMoney(afterTrade)
+                    if (parsed != null) return parsed to afterTrade
+                }
+            }
+        }
+        return null
     }
 
     private fun hasPositionsHeader(allLower: List<String>): Boolean {

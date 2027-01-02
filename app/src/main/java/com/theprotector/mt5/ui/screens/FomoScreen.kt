@@ -56,7 +56,6 @@ fun FomoScreen(
 ) {
     val active = state.activeRules
     val pending = state.pendingTier2Items
-    val londonLabel = active.londonStart.ifBlank { "08:50" }
 
     var ratioFirst by remember(active.ratioFirstPct, pending[Tier2FieldKey.RATIO]?.encodedValue) {
         mutableStateOf(pending[Tier2FieldKey.RATIO]?.encodedValue ?: active.ratioFirstPct.toString())
@@ -107,7 +106,7 @@ fun FomoScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Edit any entry rule anytime and press Save. Turning FOMO ON applies immediately. Turning OFF and all entry rule edits are Tier 2 and apply automatically at the next London start ($londonLabel SAST) — no confirmation step, never at NY, never mid-session.",
+            text = "Edit any entry rule or toggle FOMO ON/OFF anytime. All changes apply immediately when saved.",
             color = TextSecondary,
             fontSize = 13.sp
         )
@@ -136,7 +135,7 @@ fun FomoScreen(
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
-                        text = "Applies automatically at next London start. All FOMO entry rules stay fully enforced until then.",
+                        text = "FOMO changes now apply immediately when toggled.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -171,8 +170,7 @@ fun FomoScreen(
                     Text(
                         text = when {
                             !state.fomoProtectionEnabled -> "TURN FOMO ON (NOW)"
-                            state.fomoPendingOff -> "RESTART PENDING OFF"
-                            else -> "SAVE FOMO OFF (NEXT LONDON)"
+                            else -> "TURN FOMO OFF (NOW)"
                         },
                         color = if (!state.fomoProtectionEnabled) Color.Black else Color.White,
                         fontWeight = FontWeight.Bold,

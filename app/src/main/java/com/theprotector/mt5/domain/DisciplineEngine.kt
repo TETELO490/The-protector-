@@ -109,15 +109,16 @@ object DisciplineEngine {
             logs.add("SESSION" to "Entered ${sessionEval.sessionType.label} session (${sessionEval.sessionKey})")
         }
 
-        // 4. Observe real MT5 screen snapshot (NEVER invent data when not on Trade tab)
+        // 4. Observe real MT5 screen snapshot (balance/positions count strictly from Trade tab; floating PnL also read from MT5 bottom-nav Trade pill)
         val tradeTabConfirmed = snapshot.isMt5Foreground && snapshot.isTradeTabDetected
+        val livePnlConfirmed = snapshot.isMt5Foreground && (snapshot.isTradeTabDetected || snapshot.floatingPnl != null)
         val currentPositionsCount: Int? = if (tradeTabConfirmed) {
             snapshot.detectedPositionCount ?: snapshot.positions.size
         } else {
             null
         }
         val currentBalance: Double? = if (tradeTabConfirmed) snapshot.balance else null
-        val currentPnl: Double? = if (tradeTabConfirmed) snapshot.floatingPnl else null
+        val currentPnl: Double? = if (snapshot.isMt5Foreground) snapshot.floatingPnl else null
         val mode = runCatching { AccountMode.valueOf(state.accountMode) }.getOrDefault(AccountMode.NONE)
 
         // Persist real balance if read
@@ -290,6 +291,11 @@ object DisciplineEngine {
             }
 
             state = state.copy(lastKnownOpenPositions = currentPositionsCount)
+        } else if (livePnlConfirmed && snapshot.detectedPositionCount != null && snapshot.detectedPositionCount > 0) {
+            state = state.copy(
+                hadOpenTradeSession = true,
+                lastKnownOpenPositions = maxOf(state.lastKnownOpenPositions, snapshot.detectedPositionCount)
+            )
         }
 
         // 5. Account / Risk Limit Rule
@@ -306,7 +312,7 @@ object DisciplineEngine {
             (tradeCountDecreasedNow || previous.hadOpenTradeSession || previous.lastKnownOpenPositions > 0)
 
         if (lockImmediatelyOnRiskBreach) {
-            if (tradeTabConfirmed && !state.isSessionLocked && (totalPnlBreach || singlePosBreach || realisedLossBreach)) {
+            if (livePnlConfirmed && !state.isSessionLocked && (totalPnlBreach || singlePosBreach || realisedLossBreach)) {
                 val triggerAmount = when {
                     totalPnlBreach -> currentPnl
                     singlePosBreach -> snapshot.positions.mapNotNull { it.profit }.minOrNull()
@@ -339,7 +345,7 @@ object DisciplineEngine {
                     "LOCK" to "Account risk limit reached (-$$formattedLimit | hit $formattedTrigger) -> Blocking trading on this account until $untilLabel"
                 )
             }
-        } else if (tradeTabConfirmed && !state.isSessionLocked) {
+        } else if (livePnlConfirmed && !state.isSessionLocked) {
             if (realisedLossBreach) {
                 val lossDelta = -(prevBalance!! - currentBalance!!)
                 val (untilMs, untilLabel) = if (sessionEval.sessionType == SessionType.CLOSED) {

@@ -197,6 +197,10 @@ class ProtectorAccessibilityService : AccessibilityService() {
         val targetPkg = if (isTradingEvent) pkg else visibleTradingPkg
         val snapshot = parseTradingSnapshot(targetPkg, now)
 
+        if (snapshot.rawNodeCount == 0 && app.repository.hasRecentValidMt5Snapshot()) {
+            ensureLivePolling(app)
+            return
+        }
         scope.launch {
             app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
         }
@@ -272,7 +276,9 @@ class ProtectorAccessibilityService : AccessibilityService() {
                 val now = System.currentTimeMillis()
                 lastParseTimeMs = now
                 val snapshot = parseTradingSnapshot(visiblePkg, now)
-                app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
+                if (snapshot.rawNodeCount > 0 || !app.repository.hasRecentValidMt5Snapshot()) {
+                    app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
+                }
             }
             livePollJob = null
         }
@@ -316,12 +322,14 @@ class ProtectorAccessibilityService : AccessibilityService() {
                 val root = win.root ?: continue
                 val pkg = root.packageName?.toString()
                 if (pkg in MONITORED_TRADING_PACKAGES && (targetPkg == null || pkg == targetPkg)) {
-                    if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION && root.childCount > 0) {
                         @Suppress("DEPRECATION")
                         fallback?.recycle()
                         return root
                     }
-                    if (fallback == null) {
+                    if (fallback == null || (fallback.childCount == 0 && root.childCount > 0)) {
+                        @Suppress("DEPRECATION")
+                        fallback?.recycle()
                         fallback = root
                         continue
                     }

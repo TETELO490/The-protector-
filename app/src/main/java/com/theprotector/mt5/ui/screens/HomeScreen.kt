@@ -32,6 +32,7 @@ import com.theprotector.mt5.data.model.AccountMode
 import com.theprotector.mt5.data.model.ProtectorUiState
 import com.theprotector.mt5.data.model.SessionType
 import com.theprotector.mt5.data.model.UNKNOWN_MT5_TEXT
+import com.theprotector.mt5.data.repository.ProtectorRepository
 import com.theprotector.mt5.domain.SessionClock
 import com.theprotector.mt5.ui.theme.BorderSubtle
 import com.theprotector.mt5.ui.theme.DangerRed
@@ -198,11 +199,13 @@ fun HomeScreen(
                     "Anti-Bypass Lock",
                     when {
                         state.testingBypassEnabled -> "Bypassed for testing"
+                        ProtectorRepository.TESTING_EASY_UNINSTALL_MODE -> "Paused for testing (Normal uninstall OK)"
                         state.uninstallLock.requestActive -> "Tier 1 pending change active"
                         else -> "Anti-bypass lock armed"
                     },
                     valueColor = when {
                         state.testingBypassEnabled -> EmberAmber
+                        ProtectorRepository.TESTING_EASY_UNINSTALL_MODE -> SafeGreen
                         state.uninstallLock.requestActive -> DangerRed
                         else -> TextSecondary
                     }

@@ -2,6 +2,6 @@
 <resources>
     <string name="accessibility_service_label">The Protector MT5 Watcher</string>
     <string name="accessibility_service_description">Reads real text from MetaTrader 5 (net.metaquotes.metatrader5) to enforce session lock times, trade limits, deposit limits, and the -$20 SL countdown rule. No data leaves your phone.</string>
-    <string name="device_admin_description">Prevents accidental uninstall of The Protector while discipline rules and the 24-hour disable countdown are active.</string>
+    <string name="device_admin_description">Prevents accidental uninstall of The Protector while Guard protection is active.</string>
     <string name="unknown_mt5_data">UNKNOWN - Open MT5 Trade tab</string>
 </resources>

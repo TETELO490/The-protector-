@@ -28,7 +28,7 @@ class ProtectorDeviceAdminReceiver : DeviceAdminReceiver() {
                 app.repository.logSystemEvent("TAMPER", "Attempted to disable Device Admin")
             }
         }
-        return "The Protector 🔥 enforces a 24-hour cooldown before protection should be removed."
+        return "Guard protection is active. Tap ALLOW IMMEDIATELY in Guard -> Allow Deactivate / Uninstall before removing Device Admin."
     }
 
     override fun onDisabled(context: Context, intent: Intent) {

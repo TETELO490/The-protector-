@@ -307,36 +307,6 @@ fun ProtectorRootUi(
                         .fillMaxSize()
                         .padding(padding)
                 ) {
-                    if (state.testingBypassEnabled) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xF2211A0E))
-                                .border(BorderStroke(1.dp, EmberAmber.copy(alpha = 0.6f)))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "TEST BYPASS ON — Logs & locks paused",
-                                color = EmberAmber,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        app.repository.setTestingBypass(false)
-                                    }
-                                },
-                                shape = RoundedCornerShape(6.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = SafeGreen),
-                                modifier = Modifier.height(28.dp)
-                            ) {
-                                Text("Clear", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (currentTab) {
                         AppTab.HOME -> HomeScreen(
@@ -481,17 +451,6 @@ fun ProtectorRootUi(
                             onCancelPendingGuardProtection = { type ->
                                 scope.launch {
                                     app.repository.cancelPendingGuardProtection(type)
-                                }
-                            },
-                            onSetTestingBypass = { enabled ->
-                                scope.launch {
-                                    app.repository.setTestingBypass(enabled)
-                                }
-                            },
-                            onApplyAllPendingNow = { cb ->
-                                scope.launch {
-                                    val msg = app.repository.applyAllPendingNowForTesting()
-                                    cb(msg)
                                 }
                             }
                         )

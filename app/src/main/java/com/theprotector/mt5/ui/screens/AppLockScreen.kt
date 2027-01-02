@@ -266,7 +266,7 @@ fun AppLockScreen(
                     }
 
                     Text(
-                        text = "Unlocking does not override active session, drawdown, deposit, or 24h Guard locks.",
+                        text = "Unlocking does not override active session, drawdown, deposit, or Guard locks.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         textAlign = TextAlign.Center

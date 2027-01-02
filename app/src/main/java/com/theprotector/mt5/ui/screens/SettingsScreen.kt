@@ -76,7 +76,6 @@ fun SettingsScreen(
     val active = state.activeRules
     val pending = state.pendingTier2Items
     val pendingT1 = state.pendingSessionTimes
-    val londonLabel = active.londonStart.ifBlank { "08:50" }
 
     var defaultLotSize by remember(active.defaultLotSize, pending[Tier2FieldKey.DEFAULT_LOT_SIZE]?.encodedValue) {
         mutableStateOf(pending[Tier2FieldKey.DEFAULT_LOT_SIZE]?.encodedValue ?: active.defaultLotSize?.toString().orEmpty())
@@ -132,13 +131,13 @@ fun SettingsScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Every setting is editable anytime — no unlock window, no confirm step. Press Save to start its pending timer; it applies automatically when due. Opening/entry rules live on the FOMO page.",
+            text = "Every rule and session setting applies immediately when you press Save so you can test every feature right away.",
             color = TextSecondary,
             fontSize = 13.sp
         )
 
         Text(
-            text = "TIER 2 — RISK & ACCOUNT RULES (NEXT LONDON $londonLabel SAST)",
+            text = "RISK & ACCOUNT RULES (APPLIES IMMEDIATELY)",
             color = EmberAmber,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold
@@ -271,13 +270,13 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "TIER 1 — SESSION TIMES (AUTO-APPLIES 24H AFTER SAVE)",
+                    "SESSION TIMES (APPLIES IMMEDIATELY)",
                     color = DangerRed,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "Edit London/NY times anytime and press Save. The 24-hour countdown starts immediately and applies automatically when it reaches 00:00:00 — no unlock window, no confirm step.",
+                    "Edit London/NY session times anytime and press Save. New session times apply immediately.",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -343,7 +342,7 @@ fun SettingsScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
                 ) {
                     Text(
-                        text = if (pendingT1 != null) "SAVE & RESTART 24H TIMER (TIER 1)" else "SAVE SESSION TIMES (APPLIES +24H)",
+                        text = "SAVE SESSION TIMES (APPLIES NOW)",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp
@@ -688,7 +687,7 @@ private fun AppLockSettingsCard(
                 fontFamily = FontFamily.Monospace
             )
             Text(
-                text = "Protects The Protector app and MetaTrader 5 / MetaTrader 4 with your PIN and Pattern. Unlocking grants access only — active session, drawdown, deposit, and 24h Guard locks still stay enforced.",
+                text = "Protects The Protector app and MetaTrader 5 / MetaTrader 4 with your PIN and Pattern. Unlocking grants access only — active session, drawdown, deposit, and Guard locks still stay enforced.",
                 color = TextSecondary,
                 fontSize = 11.sp
             )
