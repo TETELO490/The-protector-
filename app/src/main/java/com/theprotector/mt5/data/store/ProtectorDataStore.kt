@@ -221,6 +221,18 @@ class ProtectorDataStore(private val context: Context) {
                 put("lockedThisSession", acc.lockedThisSession)
                 put("lockReason", acc.lockReason)
                 put("lockedAtEpochMs", acc.lockedAtEpochMs)
+                put("monitorLockActive", acc.monitorLockActive)
+                put("countdownActive", acc.countdownActive)
+                put("countdownEndEpochMs", acc.countdownEndEpochMs)
+                put("countdownEndElapsedMs", acc.countdownEndElapsedMs)
+                put("countdownBootCount", acc.countdownBootCount)
+                acc.countdownTriggerPnl?.let { put("countdownTriggerPnl", it) }
+                put("setupsUsedSession", acc.setupsUsedSession)
+                put("depositsUsedSession", acc.depositsUsedSession)
+                put("hadOpenTradeSession", acc.hadOpenTradeSession)
+                put("lastKnownOpenPositions", acc.lastKnownOpenPositions)
+                acc.lastKnownBalance?.let { put("lastKnownBalance", it) }
+                put("knownPositionSignaturesCsv", acc.knownPositionSignaturesCsv)
             }
             arr.put(obj)
         }
@@ -404,6 +416,12 @@ class ProtectorDataStore(private val context: Context) {
                     } else {
                         null
                     }
+                    val parsedTriggerPnl = if (obj.has("countdownTriggerPnl") && !obj.isNull("countdownTriggerPnl")) {
+                        obj.optDouble("countdownTriggerPnl", Double.NaN).takeIf { !it.isNaN() }
+                    } else null
+                    val parsedBalance = if (obj.has("lastKnownBalance") && !obj.isNull("lastKnownBalance")) {
+                        obj.optDouble("lastKnownBalance", Double.NaN).takeIf { !it.isNaN() }
+                    } else null
                     out.add(
                         RegisteredTradingAccount(
                             accountNumber = number,
@@ -411,7 +429,19 @@ class ProtectorDataStore(private val context: Context) {
                             riskPerSetupUsd = parsedRisk,
                             lockedThisSession = obj.optBoolean("lockedThisSession", false),
                             lockReason = obj.optString("lockReason", ""),
-                            lockedAtEpochMs = obj.optLong("lockedAtEpochMs", 0L)
+                            lockedAtEpochMs = obj.optLong("lockedAtEpochMs", 0L),
+                            monitorLockActive = obj.optBoolean("monitorLockActive", false),
+                            countdownActive = obj.optBoolean("countdownActive", false),
+                            countdownEndEpochMs = obj.optLong("countdownEndEpochMs", 0L),
+                            countdownEndElapsedMs = obj.optLong("countdownEndElapsedMs", 0L),
+                            countdownBootCount = obj.optInt("countdownBootCount", -1),
+                            countdownTriggerPnl = parsedTriggerPnl,
+                            setupsUsedSession = obj.optInt("setupsUsedSession", 0),
+                            depositsUsedSession = obj.optInt("depositsUsedSession", 0),
+                            hadOpenTradeSession = obj.optBoolean("hadOpenTradeSession", false),
+                            lastKnownOpenPositions = obj.optInt("lastKnownOpenPositions", 0),
+                            lastKnownBalance = parsedBalance,
+                            knownPositionSignaturesCsv = obj.optString("knownPositionSignaturesCsv", "")
                         )
                     )
                 }

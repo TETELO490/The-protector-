@@ -156,8 +156,29 @@ object DisciplineEngine {
                 )
                 logs.add("TRADE" to "New open position detected (session count: $updatedSessionSetups)")
 
-                // Prop Firm: opening a 2nd position in same session immediately locks MT5
-                if (rules.propFirmModeEnabled && mode == AccountMode.PROP_FIRM && updatedSessionSetups > rules.setupsPerSession) {
+                // Monitor Lock Mode: opening ANY new trade while locked immediately enforces full session lock
+                if (state.isMonitorLockActive && !state.isSessionLocked) {
+                    val (untilMs, untilLabel) = if (sessionEval.sessionType == SessionType.CLOSED) {
+                        sessionEval.nextSessionEpochMs to sessionEval.nextSessionLabel
+                    } else {
+                        SessionClock.nextSessionFromSpecific(
+                            sessionEval.currentEpochMs,
+                            sessionEval.sessionType,
+                            rules
+                        )
+                    }
+                    state = state.copy(
+                        isSessionLocked = true,
+                        lockedUntilEpochMs = untilMs,
+                        lockedUntilLabel = untilLabel,
+                        lockReason = "Monitor Lock violation — new trade opened while blocked",
+                        isMonitorLockActive = false,
+                        countdownActive = false
+                    )
+                    triggerAlarm = true
+                    logs.add("LOCK" to "Monitor Lock violation (new trade opened) -> Full MT5 lock until $untilLabel")
+                } else if (rules.propFirmModeEnabled && mode == AccountMode.PROP_FIRM && updatedSessionSetups > rules.setupsPerSession) {
+                    // Prop Firm: opening a 2nd position in same session immediately locks MT5
                     val (untilMs, untilLabel) = SessionClock.nextSessionFromSpecific(
                         sessionEval.currentEpochMs,
                         sessionEval.sessionType,
@@ -171,6 +192,7 @@ object DisciplineEngine {
                         isMonitorLockActive = false,
                         countdownActive = false
                     )
+                    triggerAlarm = true
                     logs.add("LOCK" to "Prop Firm 2nd setup violation -> Locked until $untilLabel")
                 }
             } else if (currentPositionsCount > 0) {

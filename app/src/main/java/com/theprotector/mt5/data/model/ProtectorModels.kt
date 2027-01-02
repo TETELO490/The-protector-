@@ -33,7 +33,8 @@ enum class OverlayType {
     APP_LOCK_MT5,
     MULTI_ACCOUNT_VERIFY,
     MULTI_ACCOUNT_LOCKED_SWITCH,
-    MULTI_ACCOUNT_UNREGISTERED
+    MULTI_ACCOUNT_UNREGISTERED,
+    PORTRAIT_ONLY_LOCK
 }
 
 enum class MultiAccountVerifyState(val label: String) {
@@ -51,7 +52,19 @@ data class RegisteredTradingAccount(
     val riskPerSetupUsd: Double? = null,
     val lockedThisSession: Boolean = false,
     val lockReason: String = "",
-    val lockedAtEpochMs: Long = 0L
+    val lockedAtEpochMs: Long = 0L,
+    val monitorLockActive: Boolean = false,
+    val countdownActive: Boolean = false,
+    val countdownEndEpochMs: Long = 0L,
+    val countdownEndElapsedMs: Long = 0L,
+    val countdownBootCount: Int = -1,
+    val countdownTriggerPnl: Double? = null,
+    val setupsUsedSession: Int = 0,
+    val depositsUsedSession: Int = 0,
+    val hadOpenTradeSession: Boolean = false,
+    val lastKnownOpenPositions: Int = 0,
+    val lastKnownBalance: Double? = null,
+    val knownPositionSignaturesCsv: String = ""
 )
 
 data class TouchHoleRect(
@@ -69,7 +82,10 @@ data class MultiAccountOverlaySpec(
     val accountNumber: String = "",
     val message: String = "Tap ☰ to verify account",
     val hamburgerHole: TouchHoleRect? = null,
-    val manageAccountsHole: TouchHoleRect? = null
+    val manageAccountsHole: TouchHoleRect? = null,
+    val quotesNavHole: TouchHoleRect? = null,
+    val showQuotesSwitchOnly: Boolean = false,
+    val highlightHamburgerCircle: Boolean = false
 )
 
 enum class AppLockMethod(val label: String) {
@@ -199,7 +215,11 @@ data class Mt5Snapshot(
     val detectedAccountNumber: String? = null,
     val detectedManageAccountsScreen: Boolean = false,
     val hamburgerBounds: TouchHoleRect? = null,
-    val manageAccountsBounds: TouchHoleRect? = null
+    val manageAccountsBounds: TouchHoleRect? = null,
+    val quotesNavHole: TouchHoleRect? = null,
+    val isQuotesTab: Boolean = false,
+    val monitorBlockRects: List<TouchHoleRect> = emptyList(),
+    val isLandscape: Boolean = false
 ) {
     val hasAccountData: Boolean
         get() = balance != null || equity != null || floatingPnl != null || positions.isNotEmpty()

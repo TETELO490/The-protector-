@@ -184,11 +184,16 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 3. Throttle noisy content changes while keeping window state/split-screen events instantaneous
-        val contentThrottleMs = if (app.repository.isMultiAccountModeActive()) 75L else 200L
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-            now - lastParseTimeMs < contentThrottleMs
-        ) {
+        // 3. Throttle noisy content changes while keeping window state/clicks/Monitor Lock instantaneous
+        val noNewTradesActive = app.repository.isNoNewTradesAllowedSync()
+        val contentThrottleMs = when {
+            noNewTradesActive -> 40L
+            app.repository.isMultiAccountModeActive() -> 75L
+            else -> 200L
+        }
+        val bypassThrottle = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+        if (!bypassThrottle && now - lastParseTimeMs < contentThrottleMs) {
             ensureLivePolling(app)
             return
         }
@@ -201,6 +206,19 @@ class ProtectorAccessibilityService : AccessibilityService() {
             ensureLivePolling(app)
             return
         }
+
+        val portraitLock = app.repository.evaluatePortraitOnlyLockSync(snapshot)
+        if (portraitLock != null) {
+            app.repository.showImmediateNewOrderBlockSync(portraitLock)
+        } else {
+            // Instant 0ms New Order screen block when Monitor Lock or Prop Firm 1-setup limit is active
+            val instantNewOrderBlock = app.repository.evaluateNewOrderBlockSync(snapshot)
+            if (instantNewOrderBlock != null) {
+                app.repository.showImmediateNewOrderBlockSync(instantNewOrderBlock)
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+
         scope.launch {
             app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
         }
@@ -277,6 +295,16 @@ class ProtectorAccessibilityService : AccessibilityService() {
                 lastParseTimeMs = now
                 val snapshot = parseTradingSnapshot(visiblePkg, now)
                 if (snapshot.rawNodeCount > 0 || !app.repository.hasRecentValidMt5Snapshot()) {
+                    val portraitLock = app.repository.evaluatePortraitOnlyLockSync(snapshot)
+                    if (portraitLock != null) {
+                        app.repository.showImmediateNewOrderBlockSync(portraitLock)
+                    } else {
+                        val pollNewOrderBlock = app.repository.evaluateNewOrderBlockSync(snapshot)
+                        if (pollNewOrderBlock != null) {
+                            app.repository.showImmediateNewOrderBlockSync(pollNewOrderBlock)
+                            performGlobalAction(GLOBAL_ACTION_BACK)
+                        }
+                    }
                     app.repository.onMt5Snapshot(snapshot, accessibilityEnabled = true)
                 }
             }

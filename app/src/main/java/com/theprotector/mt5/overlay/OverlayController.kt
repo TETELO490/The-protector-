@@ -2,6 +2,7 @@ package com.theprotector.mt5.overlay
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -97,6 +98,8 @@ class OverlayController(
     private var currentType: OverlayType = OverlayType.NONE
     private val multiHoleViews = mutableListOf<View>()
     private var lastMultiHoleKey: String = ""
+    private val monitorViews = mutableListOf<View>()
+    private var lastMonitorRenderKey: String = ""
     private var countdownTimerView: TextView? = null
     private var bannerTitleView: TextView? = null
     private var bannerMessageView: TextView? = null
@@ -114,7 +117,7 @@ class OverlayController(
         }
 
         // Update existing view in place when same overlay type is active to prevent flicker
-        if (currentView != null && currentType == decision.type) {
+        if (currentView != null && monitorViews.isEmpty() && currentType == decision.type) {
             bannerTitleView?.text = decision.title
             bannerMessageView?.text = decision.message
             bannerSecondaryView?.text = decision.secondaryText
@@ -145,6 +148,8 @@ class OverlayController(
             OverlayType.MULTI_ACCOUNT_VERIFY,
             OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH,
             OverlayType.MULTI_ACCOUNT_UNREGISTERED -> buildFullLockOverlay(decision) to fullScreenParams()
+
+            OverlayType.PORTRAIT_ONLY_LOCK -> buildFullLockOverlay(decision) to fullScreenParams(lockPortrait = false)
 
             OverlayType.NONE -> return
         }
@@ -187,8 +192,9 @@ class OverlayController(
         } ?: TouchHoleRect(0, statusBarH, defaultBtnW, statusBarH + defaultBtnH)
 
         val allowManageHole = spec.state == MultiAccountVerifyState.LOCKED ||
-            spec.state == MultiAccountVerifyState.UNREGISTERED
-        val h2 = if (allowManageHole) {
+            spec.state == MultiAccountVerifyState.UNREGISTERED ||
+            decision.type == OverlayType.MONITOR_LOCK_BANNER
+        val h2 = if (allowManageHole && !spec.showQuotesSwitchOnly) {
             spec.manageAccountsHole?.takeIf { it.isValid }?.let { raw ->
                 val top = raw.top.coerceIn(h1.bottom + dp(4), screenH - dp(40))
                 val bottom = raw.bottom.coerceIn(top + dp(40), (top + dp(80)).coerceAtMost(screenH))
@@ -200,7 +206,18 @@ class OverlayController(
             null
         }
 
-        val renderKey = "${decision.type}|${spec.state}|${spec.accountNumber}|${spec.message}|${h1.left},${h1.top},${h1.right},${h1.bottom}|${h2?.left},${h2?.top},${h2?.right},${h2?.bottom}"
+        val qHole = if (spec.showQuotesSwitchOnly && h2 == null) {
+            spec.quotesNavHole?.takeIf { it.isValid }
+                ?: TouchHoleRect(0, (screenH * 0.875f).toInt(), (screenW * 0.205f).toInt(), screenH)
+        } else {
+            null
+        }
+
+        val renderKey = "${decision.type}|${spec.state}|${spec.accountNumber}|${spec.message}|" +
+            "${spec.showQuotesSwitchOnly}|${spec.highlightHamburgerCircle}|" +
+            "${h1.left},${h1.top},${h1.right},${h1.bottom}|" +
+            "${h2?.left},${h2?.top},${h2?.right},${h2?.bottom}|" +
+            "${qHole?.left},${qHole?.top},${qHole?.right},${qHole?.bottom}"
         if (multiHoleViews.isNotEmpty() && lastMultiHoleKey == renderKey) {
             bannerTitleView?.text = decision.title
             bannerMessageView?.text = decision.message
@@ -211,10 +228,10 @@ class OverlayController(
         removeOverlay()
 
         val tintColor = Color.parseColor("#D9050608")
-        val holeBorderColor = if (spec.state == MultiAccountVerifyState.VERIFY) {
-            Color.parseColor("#FFAB40")
-        } else {
-            Color.parseColor("#FF5252")
+        val holeBorderColor = when {
+            spec.highlightHamburgerCircle || qHole != null -> Color.parseColor("#38BDF8")
+            spec.state == MultiAccountVerifyState.VERIFY -> Color.parseColor("#FFAB40")
+            else -> Color.parseColor("#FF5252")
         }
 
         fun addBlockerRect(left: Int, top: Int, right: Int, bottom: Int, content: View? = null) {
@@ -243,6 +260,24 @@ class OverlayController(
             }
         }
 
+        fun addTargetHighlightRing(hole: TouchHoleRect, oval: Boolean) {
+            val w = (hole.right - hole.left).coerceAtLeast(1)
+            val h = (hole.bottom - hole.top).coerceAtLeast(1)
+            val ring = View(context).apply {
+                background = GradientDrawable().apply {
+                    shape = if (oval) GradientDrawable.OVAL else GradientDrawable.RECTANGLE
+                    if (!oval) cornerRadius = dp(10).toFloat()
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(3), holeBorderColor)
+                }
+            }
+            try {
+                windowManager.addView(ring, nonTouchableOverlayParams(hole.left, hole.top, w, h))
+                multiHoleViews.add(ring)
+            } catch (_: Exception) {
+            }
+        }
+
         fun buildInstructionCard(compact: Boolean): View {
             val wrap = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -260,9 +295,10 @@ class OverlayController(
                 }
             }
             val badge = TextView(context).apply {
-                text = when (spec.state) {
-                    MultiAccountVerifyState.LOCKED -> "ACCOUNT LOCKED"
-                    MultiAccountVerifyState.UNREGISTERED -> "UNREGISTERED ACCOUNT"
+                text = when {
+                    decision.type == OverlayType.MONITOR_LOCK_BANNER -> "MONITOR LOCK — QUOTES PAGE"
+                    spec.state == MultiAccountVerifyState.LOCKED -> "ACCOUNT LOCKED"
+                    spec.state == MultiAccountVerifyState.UNREGISTERED -> "UNREGISTERED ACCOUNT"
                     else -> "MULTI-ACCOUNT VERIFY"
                 }
                 setTextColor(holeBorderColor)
@@ -289,7 +325,11 @@ class OverlayController(
 
             val sec = TextView(context).apply {
                 text = decision.secondaryText.ifBlank {
-                    if (h2 != null) "Only ☰ and Manage accounts are unlocked." else "Only the top-left ☰ button is unlocked."
+                    when {
+                        qHole != null -> "Only the bottom-left Quotes tab is unlocked."
+                        h2 != null -> "Only ☰ and Manage accounts are unlocked."
+                        else -> "Only the top-left ☰ circle is unlocked on Quotes."
+                    }
                 }
                 setTextColor(Color.parseColor("#94A3B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -310,28 +350,60 @@ class OverlayController(
             return wrap
         }
 
-        // Top strip above ☰
-        addBlockerRect(0, 0, screenW, h1.top)
-        // Left strip next to ☰ (if offset)
-        addBlockerRect(0, h1.top, h1.left, h1.bottom)
-        // Right strip blocking +, pencil/edit, title, right toolbar icons
-        addBlockerRect(h1.right, h1.top, screenW, h1.bottom)
-
-        if (h2 == null) {
-            // 1-hole mode: entire screen below ☰ row blocked (chart, prices, positions, bottom nav, trading buttons)
-            addBlockerRect(0, h1.bottom, screenW, screenH, buildInstructionCard(compact = false))
+        if (qHole != null) {
+            // Non-Quotes screen while account is locked: ONLY bottom-left Quotes tab is clickable
+            addBlockerRect(0, 0, screenW, qHole.top, buildInstructionCard(compact = false))
+            addBlockerRect(0, qHole.top, qHole.left, qHole.bottom)
+            addBlockerRect(qHole.right, qHole.top, screenW, qHole.bottom)
+            addBlockerRect(0, qHole.bottom, screenW, screenH)
+            addTargetHighlightRing(qHole, oval = false)
         } else {
-            // 2-hole mode: block between ☰ and Manage accounts, beside Manage accounts, and everything below Manage accounts
-            val midSpace = h2.top - h1.bottom
-            val placeAbove = midSpace > (screenH - h2.bottom) && midSpace >= dp(240)
-            addBlockerRect(0, h1.bottom, screenW, h2.top, if (placeAbove) buildInstructionCard(compact = true) else null)
-            addBlockerRect(0, h2.top, h2.left, h2.bottom)
-            addBlockerRect(h2.right, h2.top, screenW, h2.bottom)
-            addBlockerRect(0, h2.bottom, screenW, screenH, if (!placeAbove) buildInstructionCard(compact = true) else null)
+            // Top strip above ☰
+            addBlockerRect(0, 0, screenW, h1.top)
+            // Left strip next to ☰ (if offset)
+            addBlockerRect(0, h1.top, h1.left, h1.bottom)
+            // Right strip blocking +, pencil/edit, title, right toolbar icons
+            addBlockerRect(h1.right, h1.top, screenW, h1.bottom)
+
+            if (h2 == null) {
+                // 1-hole mode: entire screen below ☰ row blocked (chart, prices, positions, bottom nav, trading buttons)
+                addBlockerRect(0, h1.bottom, screenW, screenH, buildInstructionCard(compact = false))
+                if (spec.highlightHamburgerCircle) {
+                    addTargetHighlightRing(h1, oval = true)
+                }
+            } else {
+                // 2-hole mode: block between ☰ and Manage accounts, beside Manage accounts, and everything below Manage accounts
+                val midSpace = h2.top - h1.bottom
+                val placeAbove = midSpace > (screenH - h2.bottom) && midSpace >= dp(240)
+                addBlockerRect(0, h1.bottom, screenW, h2.top, if (placeAbove) buildInstructionCard(compact = true) else null)
+                addBlockerRect(0, h2.top, h2.left, h2.bottom)
+                addBlockerRect(h2.right, h2.top, screenW, h2.bottom)
+                addBlockerRect(0, h2.bottom, screenW, screenH, if (!placeAbove) buildInstructionCard(compact = true) else null)
+            }
         }
 
         currentType = decision.type
         lastMultiHoleKey = renderKey
+    }
+
+    private fun nonTouchableOverlayParams(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            widthPx,
+            heightPx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = xPx
+            y = yPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
     }
 
     private fun blockerRectParams(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int): WindowManager.LayoutParams {
@@ -370,6 +442,134 @@ class OverlayController(
         return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(28)
     }
 
+    fun isDeviceLandscape(): Boolean {
+        val (w, h) = getRealScreenSize()
+        return w > h
+    }
+
+    /**
+     * Renders Monitor Lock touch-blocker shields directly over the exact top header/One-Click bar,
+     * bottom-left Quotes tab, and any "New order" popup buttons while leaving Charts, Trade positions,
+     * Modify SL/TP, and Close position open below.
+     */
+    fun updateMonitorLockOverlay(decision: OverlayDecision, blockRects: List<TouchHoleRect>) {
+        if (!Settings.canDrawOverlays(context)) {
+            removeOverlay()
+            return
+        }
+        if (decision.type == OverlayType.NONE) {
+            removeOverlay()
+            return
+        }
+        if (blockRects.isEmpty()) {
+            update(decision)
+            return
+        }
+
+        val renderKey = "${decision.type}|${decision.title}|" +
+            blockRects.joinToString(";") { "${it.left},${it.top},${it.right},${it.bottom}" }
+        if (monitorViews.isNotEmpty() && lastMonitorRenderKey == renderKey) {
+            bannerTitleView?.text = decision.title
+            bannerMessageView?.text = decision.message
+            return
+        }
+
+        removeOverlay()
+
+        val (screenW, screenH) = getRealScreenSize()
+        var hasTopBlocker = false
+
+        for (r in blockRects) {
+            val w = (r.right - r.left).coerceAtLeast(1)
+            val h = (r.bottom - r.top).coerceAtLeast(1)
+            val isWide = w >= (screenW * 0.55f).toInt()
+            val isBottomNavTab = r.top >= (screenH * 0.78f).toInt()
+            if (isWide && r.top <= dp(24)) hasTopBlocker = true
+
+            val panel = FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isWide) "#C2090C14" else "#D9090C14"))
+                    cornerRadius = dp(if (isWide) 6 else 8).toFloat()
+                    setStroke(dp(2), Color.parseColor("#FF5252"))
+                }
+                isClickable = true
+                setOnTouchListener { _, _ -> true }
+            }
+
+            if (isWide) {
+                val topPad = if (r.top <= getStatusBarHeightPx()) getStatusBarHeightPx() + dp(4) else dp(8)
+                val col = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(dp(14), topPad, dp(14), dp(8))
+                }
+                val title = TextView(context).apply {
+                    text = "🔒 MONITOR LOCK — NEW TRADES BLOCKED"
+                    setTextColor(Color.parseColor("#FFFF5252"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                }
+                val sub = TextView(context).apply {
+                    text = "Watch chart or close / adjust SL on open trade below"
+                    setTextColor(Color.parseColor("#FFE2E8F0"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    gravity = Gravity.CENTER
+                }
+                col.addView(title)
+                col.addView(sub)
+                panel.addView(
+                    col,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            } else {
+                val lockLabel = TextView(context).apply {
+                    text = when {
+                        isBottomNavTab -> "🔒\nBLOCKED"
+                        w >= dp(120) -> "🔒 NO NEW TRADE"
+                        else -> "🔒"
+                    }
+                    setTextColor(Color.parseColor("#FFFF5252"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isBottomNavTab) 10f else if (w >= dp(120)) 11f else 13f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                }
+                panel.addView(
+                    lockLabel,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            try {
+                windowManager.addView(panel, blockerRectParams(r.left, r.top, w, h))
+                monitorViews.add(panel)
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!hasTopBlocker) {
+            val banner = buildMonitorBanner(decision)
+            val params = nonBlockingTopBannerParams().apply {
+                y = dp(6)
+            }
+            try {
+                windowManager.addView(banner, params)
+                currentView = banner
+            } catch (_: Exception) {
+                currentView = null
+            }
+        }
+
+        currentType = decision.type
+        lastMonitorRenderKey = renderKey
+    }
+
     fun removeOverlay() {
         val view = currentView
         if (view != null) {
@@ -387,7 +587,17 @@ class OverlayController(
             }
             multiHoleViews.clear()
         }
+        if (monitorViews.isNotEmpty()) {
+            for (v in monitorViews) {
+                try {
+                    windowManager.removeView(v)
+                } catch (_: Exception) {
+                }
+            }
+            monitorViews.clear()
+        }
         lastMultiHoleKey = ""
+        lastMonitorRenderKey = ""
         currentView = null
         currentType = OverlayType.NONE
         countdownTimerView = null
@@ -438,7 +648,7 @@ class OverlayController(
         }, 250L)
     }
 
-    private fun fullScreenParams(): WindowManager.LayoutParams {
+    private fun fullScreenParams(lockPortrait: Boolean = true): WindowManager.LayoutParams {
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -448,6 +658,9 @@ class OverlayController(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
+            if (lockPortrait) {
+                screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
     }
 

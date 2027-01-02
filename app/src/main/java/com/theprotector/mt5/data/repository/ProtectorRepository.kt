@@ -154,6 +154,9 @@ class ProtectorRepository(private val context: Context) {
     private var monitorLockActiveCached: Boolean = false
 
     @Volatile
+    private var propSecondSetupBlockedCached: Boolean = false
+
+    @Volatile
     private var lastKnownOpenPositionsCached: Int = 0
 
     @Volatile
@@ -278,7 +281,8 @@ class ProtectorRepository(private val context: Context) {
             OverlayType.APP_LOCK_MT5,
             OverlayType.MULTI_ACCOUNT_VERIFY,
             OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH,
-            OverlayType.MULTI_ACCOUNT_UNREGISTERED -> true
+            OverlayType.MULTI_ACCOUNT_UNREGISTERED,
+            OverlayType.PORTRAIT_ONLY_LOCK -> true
             else -> false
         }
     }
@@ -692,6 +696,47 @@ class ProtectorRepository(private val context: Context) {
         return null
     }
 
+    fun isNoNewTradesAllowedSync(): Boolean {
+        if (testingBypassCached || !protectionStartedCached) return false
+        val app = context.applicationContext as? ProtectorApp
+        if (app?.isLicenseInitializedAndActive() != true) return false
+        return monitorLockActiveCached || propSecondSetupBlockedCached
+    }
+
+    fun evaluatePortraitOnlyLockSync(snapshot: Mt5Snapshot? = null): OverlayDecision? {
+        if (testingBypassCached || !protectionStartedCached) return null
+        val app = context.applicationContext as? ProtectorApp
+        if (app?.isLicenseInitializedAndActive() != true) return null
+        val landscape = snapshot?.isLandscape == true || overlayController.isDeviceLandscape()
+        if (!landscape) return null
+        return OverlayDecision(
+            type = OverlayType.PORTRAIT_ONLY_LOCK,
+            title = "Portrait Mode Only",
+            message = "Landscape mode is not allowed",
+            secondaryText = "Rotate your phone upright to continue."
+        )
+    }
+
+    fun evaluateNewOrderBlockSync(snapshot: Mt5Snapshot): OverlayDecision? {
+        if (!snapshot.isMt5Foreground || !snapshot.isNewOrderScreenDetected) return null
+        if (!isNoNewTradesAllowedSync()) return null
+        return if (monitorLockActiveCached) {
+            OverlayDecision(
+                type = OverlayType.MONITOR_NEW_ORDER_BLOCK,
+                title = "Monitor Lock - No New Trades",
+                message = "You may watch charts, check Trade tab, tighten SL, or close your open position only.",
+                secondaryText = "🔒 MONITOR LOCK"
+            )
+        } else {
+            OverlayDecision(
+                type = OverlayType.PROP_SECOND_SETUP_BLOCK,
+                title = "Prop Firm Limit - No 2nd Trade",
+                message = "You already used your setup limit for this session.",
+                secondaryText = "Manage your current position only."
+            )
+        }
+    }
+
     /**
      * Immediately renders a hard lock overlay on the main thread (0ms dispatch delay when called
      * from AccessibilityService.onAccessibilityEvent) and arms a brief hold so kicking MT5 back
@@ -700,6 +745,22 @@ class ProtectorRepository(private val context: Context) {
     fun showImmediateHardLockSync(decision: OverlayDecision) {
         currentOverlayType = decision.type
         lastHardLockKickElapsedMs = SessionClock.elapsedRealtime()
+        latestSnapshot = latestSnapshot.copy(isMt5Foreground = true)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            overlayController.update(decision)
+        } else {
+            mainHandler.post {
+                overlayController.update(decision)
+            }
+        }
+    }
+
+    /**
+     * Immediately covers New Order screens on the main thread when Monitor Lock or Prop Firm
+     * 1-setup limit is active, without triggering the Home-exit hold timer.
+     */
+    fun showImmediateNewOrderBlockSync(decision: OverlayDecision) {
+        currentOverlayType = decision.type
         latestSnapshot = latestSnapshot.copy(isMt5Foreground = true)
         if (Looper.myLooper() == Looper.getMainLooper()) {
             overlayController.update(decision)
@@ -1484,29 +1545,52 @@ class ProtectorRepository(private val context: Context) {
         multiAccountModeEnabledCached = multiEnabled
         var registeredAccounts = ProtectorDataStore.parseRegisteredAccounts(anchor.registeredAccountsJson)
 
-        // Multi-Account session reset: when a new active session starts, unlock all registered accounts
+        // Multi-Account session reset: when a new active session starts, unlock eligible registered accounts
         val allLockedPreviously = registeredAccounts.isNotEmpty() && registeredAccounts.all { it.lockedThisSession }
         if (multiEnabled &&
             sessionEval.sessionType != SessionType.CLOSED &&
-            anchor.multiAccountSessionKey != sessionEval.sessionKey &&
-            !currentSessionState.isMonitorLockActive &&
-            (currentSessionState.lastKnownOpenPositions == 0 ||
-                (allLockedPreviously && currentSessionState.sessionKey != sessionEval.sessionKey))
+            anchor.multiAccountSessionKey != sessionEval.sessionKey
         ) {
+            var anyAccountReset = false
             val hadLocked = registeredAccounts.any { it.lockedThisSession }
-            registeredAccounts = registeredAccounts.map {
-                it.copy(lockedThisSession = false, lockReason = "", lockedAtEpochMs = 0L)
+            registeredAccounts = registeredAccounts.map { acc ->
+                val canResetAcc = (!acc.monitorLockActive && acc.lastKnownOpenPositions == 0) ||
+                    (allLockedPreviously && currentSessionState.sessionKey != sessionEval.sessionKey)
+                if (canResetAcc) {
+                    anyAccountReset = true
+                    acc.copy(
+                        lockedThisSession = false,
+                        lockReason = "",
+                        lockedAtEpochMs = 0L,
+                        monitorLockActive = false,
+                        countdownActive = false,
+                        countdownEndEpochMs = 0L,
+                        countdownEndElapsedMs = 0L,
+                        countdownBootCount = -1,
+                        countdownTriggerPnl = null,
+                        setupsUsedSession = 0,
+                        depositsUsedSession = 0,
+                        hadOpenTradeSession = false,
+                        lastKnownOpenPositions = 0,
+                        lastKnownBalance = null,
+                        knownPositionSignaturesCsv = ""
+                    )
+                } else {
+                    acc
+                }
             }
-            dataStore.saveRegisteredAccounts(registeredAccounts, sessionEval.sessionKey)
+            if (anyAccountReset || anchor.multiAccountSessionKey.isBlank()) {
+                dataStore.saveRegisteredAccounts(registeredAccounts, sessionEval.sessionKey)
+            }
             verifiedAccountNumber = null
             sawManageAccountsScreen = false
             lastLoggedReadAccount = null
             lastLockedAccountPromptNumber = ""
             multiAccountVerifyState = MultiAccountVerifyState.VERIFY
-            if (hadLocked && !anchor.testingBypassEnabled) {
+            if (hadLocked && anyAccountReset && !anchor.testingBypassEnabled) {
                 logEvent(
                     "MULTI_ACCOUNT",
-                    "Multi-Account session reset (${sessionEval.sessionType.label}): all accounts unlocked",
+                    "Multi-Account session reset (${sessionEval.sessionType.label}): unlocked ready accounts",
                     trustedMs
                 )
             }
@@ -1660,18 +1744,47 @@ class ProtectorRepository(private val context: Context) {
             lastActiveVerifiedAccountForBalance = null
         }
 
-        val engineInputState = if (switchedVerifiedAccount) {
-            currentSessionState.copy(
-                hadOpenTradeSession = false,
-                lastKnownOpenPositions = 0,
-                lastKnownBalance = null,
-                knownPositionSignaturesCsv = "",
-                countdownActive = false,
-                countdownEndEpochMs = 0L,
-                countdownEndElapsedMs = 0L,
-                countdownBootCount = -1,
-                countdownTriggerPnl = null
-            )
+        val engineInputState = if (switchedVerifiedAccount && verifiedAccountNumber != null) {
+            val activeAcc = registeredAccounts.find { it.accountNumber == verifiedAccountNumber }
+            if (activeAcc != null) {
+                currentSessionState.copy(
+                    isSessionLocked = false,
+                    lockedUntilEpochMs = 0L,
+                    lockedUntilLabel = "",
+                    lockReason = "",
+                    isMonitorLockActive = activeAcc.monitorLockActive,
+                    countdownActive = activeAcc.countdownActive,
+                    countdownEndEpochMs = activeAcc.countdownEndEpochMs,
+                    countdownEndElapsedMs = activeAcc.countdownEndElapsedMs,
+                    countdownBootCount = activeAcc.countdownBootCount,
+                    countdownTriggerPnl = activeAcc.countdownTriggerPnl,
+                    setupsUsedSession = activeAcc.setupsUsedSession,
+                    depositsUsedSession = activeAcc.depositsUsedSession,
+                    hadOpenTradeSession = activeAcc.hadOpenTradeSession,
+                    lastKnownOpenPositions = activeAcc.lastKnownOpenPositions,
+                    lastKnownBalance = activeAcc.lastKnownBalance,
+                    knownPositionSignaturesCsv = activeAcc.knownPositionSignaturesCsv
+                )
+            } else {
+                currentSessionState.copy(
+                    isSessionLocked = false,
+                    lockedUntilEpochMs = 0L,
+                    lockedUntilLabel = "",
+                    lockReason = "",
+                    isMonitorLockActive = false,
+                    hadOpenTradeSession = false,
+                    lastKnownOpenPositions = 0,
+                    lastKnownBalance = null,
+                    knownPositionSignaturesCsv = "",
+                    setupsUsedSession = 0,
+                    depositsUsedSession = 0,
+                    countdownActive = false,
+                    countdownEndEpochMs = 0L,
+                    countdownEndElapsedMs = 0L,
+                    countdownBootCount = -1,
+                    countdownTriggerPnl = null
+                )
+            }
         } else {
             currentSessionState
         }
@@ -1685,7 +1798,7 @@ class ProtectorRepository(private val context: Context) {
             accessibilityEnabled = effectiveAccessibility,
             nowElapsedMs = nowElapsed,
             bootCount = bootCount,
-            lockImmediatelyOnRiskBreach = multiEnabled && verifiedAccountNumber != null
+            lockImmediatelyOnRiskBreach = false
         )
 
         // In Multi-Account Mode, do NOT attribute balance/position/loss events unless an account is actively verified
@@ -1697,16 +1810,24 @@ class ProtectorRepository(private val context: Context) {
         var effectiveSessionState = if (allowDisciplineMutation) result.updatedState else currentSessionState
         var allAccountsLockedNow = allAccountsLockedBeforeEval
 
-        if (multiEnabled && !anchor.testingBypassEnabled && allowDisciplineMutation && effectiveSessionState.isSessionLocked) {
-            val targetAccNum = verifiedAccountNumber
-            if (targetAccNum != null) {
+        if (multiEnabled && !anchor.testingBypassEnabled && allowDisciplineMutation && verifiedAccountNumber != null) {
+            val targetAccNum = verifiedAccountNumber!!
+            if (effectiveSessionState.isSessionLocked) {
                 val targetReason = effectiveSessionState.lockReason.ifBlank { "Account risk limit reached" }
                 val updatedAccounts = registeredAccounts.map { acc ->
-                    if (acc.accountNumber == targetAccNum && !acc.lockedThisSession) {
+                    if (acc.accountNumber == targetAccNum) {
                         acc.copy(
                             lockedThisSession = true,
-                            lockReason = targetReason,
-                            lockedAtEpochMs = trustedMs
+                            lockReason = if (acc.lockedThisSession && acc.lockReason.isNotBlank()) acc.lockReason else targetReason,
+                            lockedAtEpochMs = if (acc.lockedThisSession && acc.lockedAtEpochMs > 0L) acc.lockedAtEpochMs else trustedMs,
+                            monitorLockActive = false,
+                            countdownActive = false,
+                            countdownEndEpochMs = 0L,
+                            countdownEndElapsedMs = 0L,
+                            countdownBootCount = -1,
+                            countdownTriggerPnl = null,
+                            lastKnownOpenPositions = 0,
+                            knownPositionSignaturesCsv = ""
                         )
                     } else {
                         acc
@@ -1727,7 +1848,7 @@ class ProtectorRepository(private val context: Context) {
                         logEvent("MULTI_ACCOUNT", "ALL registered accounts locked this session — full MT5 block", trustedMs)
                     }
                 } else {
-                    // Other ACTIVE accounts remain tradable — clear global session lock and force switch/verify!
+                    // Other ACTIVE accounts remain tradable — clear global session lock and require switching via Quotes -> ☰!
                     effectiveSessionState = effectiveSessionState.copy(
                         isSessionLocked = false,
                         lockedUntilEpochMs = 0L,
@@ -1750,6 +1871,29 @@ class ProtectorRepository(private val context: Context) {
                     lastLoggedReadAccount = null
                     lastLockedAccountPromptNumber = targetAccNum
                     multiAccountVerifyState = MultiAccountVerifyState.LOCKED
+                }
+            } else {
+                // Persist Monitor Lock, Countdown, setups & open-position tracking per account so switching never leaks or loses state
+                val prevAcc = registeredAccounts.find { it.accountNumber == targetAccNum }
+                if (prevAcc != null) {
+                    val syncedAcc = prevAcc.copy(
+                        monitorLockActive = effectiveSessionState.isMonitorLockActive,
+                        countdownActive = effectiveSessionState.countdownActive,
+                        countdownEndEpochMs = effectiveSessionState.countdownEndEpochMs,
+                        countdownEndElapsedMs = effectiveSessionState.countdownEndElapsedMs,
+                        countdownBootCount = effectiveSessionState.countdownBootCount,
+                        countdownTriggerPnl = effectiveSessionState.countdownTriggerPnl,
+                        setupsUsedSession = effectiveSessionState.setupsUsedSession,
+                        depositsUsedSession = effectiveSessionState.depositsUsedSession,
+                        hadOpenTradeSession = effectiveSessionState.hadOpenTradeSession,
+                        lastKnownOpenPositions = effectiveSessionState.lastKnownOpenPositions,
+                        lastKnownBalance = effectiveSessionState.lastKnownBalance,
+                        knownPositionSignaturesCsv = effectiveSessionState.knownPositionSignaturesCsv
+                    )
+                    if (syncedAcc != prevAcc) {
+                        registeredAccounts = registeredAccounts.map { if (it.accountNumber == targetAccNum) syncedAcc else it }
+                        dataStore.saveRegisteredAccounts(registeredAccounts, sessionEval.sessionKey)
+                    }
                 }
             }
         }
@@ -1778,11 +1922,17 @@ class ProtectorRepository(private val context: Context) {
                         "⚠️ Risk Limit Reached — MT5/MT4 Locked",
                         "Account $alarmAccountNumber hit risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}). All registered accounts are now locked until ${sessionEval.nextSessionLabel}."
                     )
+                } else if (effectiveSessionState.countdownActive) {
+                    AlertNotifier.showDrawdownAlertNotification(
+                        context,
+                        "⚠️ Account $alarmAccountNumber Risk -$${String.format("%.0f", effectiveRules.propRiskUsd)} Hit",
+                        "Countdown (${effectiveRules.countdownMinutes}:00) started — enters Monitor Mode while trade stays open, or locks this account on close."
+                    )
                 } else {
                     AlertNotifier.showDrawdownAlertNotification(
                         context,
                         "⚠️ Account $alarmAccountNumber Locked",
-                        "Risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}) reached — trading on this account is blocked for this session. Switch to an active account."
+                        "Risk limit (-$${String.format("%.2f", effectiveRules.propRiskUsd)}) reached — trading on this account is blocked for this session. Go to Quotes -> ☰ to switch."
                     )
                 }
             } else if (effectiveSessionState.isSessionLocked) {
@@ -1872,6 +2022,15 @@ class ProtectorRepository(private val context: Context) {
                 )
             }
 
+            anchor.protectionStarted && snapshot.isMt5Foreground && (snapshot.isLandscape || overlayController.isDeviceLandscape()) && perms.overlayGranted -> {
+                OverlayDecision(
+                    type = OverlayType.PORTRAIT_ONLY_LOCK,
+                    title = "Portrait Mode Only",
+                    message = "Landscape mode is not allowed",
+                    secondaryText = "Rotate your phone upright to continue."
+                )
+            }
+
             anchor.protectionStarted && isAllAccountsHardLocked && (perms.overlayGranted || (!effectiveAccessibility && snapshot.isMt5Foreground)) -> {
                 val remainingSec = ((sessionEval.nextSessionEpochMs - trustedMs).coerceAtLeast(0L) + 999L) / 1000L
                 OverlayDecision(
@@ -1901,61 +2060,104 @@ class ProtectorRepository(private val context: Context) {
             }
 
             anchor.protectionStarted && multiNeedsOverlay && perms.overlayGranted -> {
+                val showQuotesHoleOnly = !snapshot.detectedDrawerOpen &&
+                    !snapshot.isQuotesTab &&
+                    snapshot.quotesNavHole != null &&
+                    (multiAccountVerifyState == MultiAccountVerifyState.LOCKED ||
+                        multiAccountVerifyState == MultiAccountVerifyState.UNREGISTERED)
+                val highlightCircleOnQuotes = snapshot.isQuotesTab && !snapshot.detectedDrawerOpen
+
                 when (multiAccountVerifyState) {
                     MultiAccountVerifyState.LOCKED -> {
                         val acctLabel = lastLockedAccountPromptNumber.ifBlank { multiAccountLastReadAccount.orEmpty() }
                         val lockedAcc = registeredAccounts.find { it.accountNumber == acctLabel }
                         val reasonDetail = lockedAcc?.lockReason?.takeIf { it.isNotBlank() }
-                        val msg = if (reasonDetail != null) {
-                            "$acctLabel locked this session ($reasonDetail). Tap ☰ -> Manage accounts to switch."
-                        } else {
-                            "$acctLabel locked this session. Tap Manage accounts and switch account."
+                        val msg = when {
+                            showQuotesHoleOnly -> if (reasonDetail != null) {
+                                "Account $acctLabel is locked ($reasonDetail). Tap Quotes at bottom-left, then tap ☰ to switch."
+                            } else {
+                                "Account $acctLabel is locked. Tap Quotes at bottom-left, then tap ☰ to switch."
+                            }
+                            highlightCircleOnQuotes -> "Account $acctLabel is locked. Press inside the ☰ circle ONLY to check or switch account."
+                            reasonDetail != null -> "$acctLabel locked this session ($reasonDetail). Tap ☰ -> Manage accounts to switch."
+                            else -> "$acctLabel locked this session. Tap Manage accounts and switch account."
                         }
                         multiOverlaySpec = MultiAccountOverlaySpec(
                             state = MultiAccountVerifyState.LOCKED,
                             accountNumber = acctLabel,
                             message = msg,
                             hamburgerHole = snapshot.hamburgerBounds,
-                            manageAccountsHole = snapshot.manageAccountsBounds
+                            manageAccountsHole = snapshot.manageAccountsBounds,
+                            quotesNavHole = snapshot.quotesNavHole,
+                            showQuotesSwitchOnly = showQuotesHoleOnly,
+                            highlightHamburgerCircle = highlightCircleOnQuotes
                         )
                         OverlayDecision(
                             type = OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH,
                             title = "⚠️ Account $acctLabel Locked",
                             message = msg,
-                            secondaryText = "Only ☰ and Manage accounts are allowed."
+                            secondaryText = when {
+                                showQuotesHoleOnly -> "Only the bottom-left Quotes tab is unlocked."
+                                highlightCircleOnQuotes -> "Only the ☰ circle is clickable on Quotes."
+                                else -> "Only ☰ and Manage accounts are allowed."
+                            }
                         )
                     }
                     MultiAccountVerifyState.UNREGISTERED -> {
                         val acctLabel = lastLockedAccountPromptNumber.ifBlank { multiAccountLastReadAccount.orEmpty() }
-                        val msg = "Unregistered account blocked."
+                        val msg = when {
+                            showQuotesHoleOnly -> "Unregistered account blocked. Tap Quotes at bottom-left, then tap ☰ to switch."
+                            highlightCircleOnQuotes -> "Press inside the ☰ circle ONLY -> Manage accounts to switch to a registered account."
+                            else -> "Unregistered account blocked."
+                        }
                         multiOverlaySpec = MultiAccountOverlaySpec(
                             state = MultiAccountVerifyState.UNREGISTERED,
                             accountNumber = acctLabel,
                             message = msg,
                             hamburgerHole = snapshot.hamburgerBounds,
-                            manageAccountsHole = snapshot.manageAccountsBounds
+                            manageAccountsHole = snapshot.manageAccountsBounds,
+                            quotesNavHole = snapshot.quotesNavHole,
+                            showQuotesSwitchOnly = showQuotesHoleOnly,
+                            highlightHamburgerCircle = highlightCircleOnQuotes
                         )
                         OverlayDecision(
                             type = OverlayType.MULTI_ACCOUNT_UNREGISTERED,
                             title = "Unregistered Account",
                             message = msg,
-                            secondaryText = if (acctLabel.isNotBlank()) "Account $acctLabel is not registered. Tap Manage accounts to switch." else "Tap Manage accounts to switch to a registered account."
+                            secondaryText = when {
+                                showQuotesHoleOnly -> "Only the bottom-left Quotes tab is unlocked."
+                                acctLabel.isNotBlank() -> "Account $acctLabel is not registered. Tap Manage accounts to switch."
+                                else -> "Tap Manage accounts to switch to a registered account."
+                            }
                         )
                     }
                     else -> {
-                        val msg = "Tap ☰ to verify account"
+                        val msg = if (highlightCircleOnQuotes) {
+                            "Press inside the ☰ circle ONLY so Protector can check your active account."
+                        } else {
+                            "Tap ☰ to verify account"
+                        }
                         multiOverlaySpec = MultiAccountOverlaySpec(
                             state = MultiAccountVerifyState.VERIFY,
                             accountNumber = "",
                             message = msg,
                             hamburgerHole = snapshot.hamburgerBounds,
-                            manageAccountsHole = null
+                            manageAccountsHole = null,
+                            quotesNavHole = snapshot.quotesNavHole,
+                            showQuotesSwitchOnly = false,
+                            highlightHamburgerCircle = highlightCircleOnQuotes
                         )
                         OverlayDecision(
                             type = OverlayType.MULTI_ACCOUNT_VERIFY,
                             title = "Verify MT5 Account",
                             message = msg,
-                            secondaryText = if (multiAccountLastReadFailed) "Could not read account number — keep drawer open so Protector can read it." else "Trading stays blocked until your account number is verified."
+                            secondaryText = if (multiAccountLastReadFailed) {
+                                "Could not read account number — keep drawer open so Protector can read it."
+                            } else if (highlightCircleOnQuotes) {
+                                "Only the top-left ☰ circle is pressable on Quotes."
+                            } else {
+                                "Trading stays blocked until your account number is verified."
+                            }
                         )
                     }
                 }
@@ -1969,16 +2171,56 @@ class ProtectorRepository(private val context: Context) {
             else -> OverlayDecision(type = OverlayType.NONE)
         }
 
-        val specToRender = multiOverlaySpec
+        // In Multi-Account Mode (with other unlocked accounts available):
+        // - On Quotes page (or drawer open) while Monitor Lock is active: allow ONLY top-left ☰ circle (& Manage accounts in drawer).
+        // - On Trade / Charts / History / Messages while Monitor Lock is active: keep Monitor rectangles AND leave bottom-left Quotes clickable.
+        val monitorOnQuotesMulti = overlayToShow.type == OverlayType.MONITOR_LOCK_BANNER &&
+            multiEnabled &&
+            !allAccountsLockedNow &&
+            (snapshot.isQuotesTab || snapshot.detectedDrawerOpen)
+
+        val specToRender = if (monitorOnQuotesMulti) {
+            MultiAccountOverlaySpec(
+                state = MultiAccountVerifyState.ACTIVE,
+                accountNumber = verifiedAccountNumber.orEmpty(),
+                message = if (snapshot.detectedDrawerOpen) {
+                    "Tap Manage accounts to switch to another account."
+                } else {
+                    "Monitor Mode: press inside the ☰ circle ONLY to check or switch account."
+                },
+                hamburgerHole = snapshot.hamburgerBounds,
+                manageAccountsHole = snapshot.manageAccountsBounds,
+                quotesNavHole = snapshot.quotesNavHole,
+                showQuotesSwitchOnly = false,
+                highlightHamburgerCircle = snapshot.isQuotesTab && !snapshot.detectedDrawerOpen
+            )
+        } else {
+            multiOverlaySpec
+        }
+
+        val monitorRectsToRender = if (overlayToShow.type == OverlayType.MONITOR_LOCK_BANNER && multiEnabled && !allAccountsLockedNow) {
+            val qHole = snapshot.quotesNavHole
+            if (qHole != null) {
+                snapshot.monitorBlockRects.filterNot { it == qHole }
+            } else {
+                snapshot.monitorBlockRects
+            }
+        } else {
+            snapshot.monitorBlockRects
+        }
+
         currentOverlayType = overlayToShow.type
         mainHandler.post {
             if (specToRender != null && (
                     overlayToShow.type == OverlayType.MULTI_ACCOUNT_VERIFY ||
                         overlayToShow.type == OverlayType.MULTI_ACCOUNT_LOCKED_SWITCH ||
-                        overlayToShow.type == OverlayType.MULTI_ACCOUNT_UNREGISTERED
+                        overlayToShow.type == OverlayType.MULTI_ACCOUNT_UNREGISTERED ||
+                        monitorOnQuotesMulti
                     )
             ) {
                 overlayController.updateMultiAccountOverlay(overlayToShow, specToRender)
+            } else if (overlayToShow.type == OverlayType.MONITOR_LOCK_BANNER) {
+                overlayController.updateMonitorLockOverlay(overlayToShow, monitorRectsToRender)
             } else {
                 overlayController.update(overlayToShow)
             }
@@ -2025,7 +2267,12 @@ class ProtectorRepository(private val context: Context) {
         lockedUntilEpochMsCached = if (multiEnabled && allAccountsLockedNow) sessionEval.nextSessionEpochMs else effectiveSessionState.lockedUntilEpochMs
         lockedUntilLabelCached = if (multiEnabled && allAccountsLockedNow) sessionEval.nextSessionLabel else effectiveSessionState.lockedUntilLabel
         lockReasonCached = if (multiEnabled && allAccountsLockedNow) "All registered accounts are locked for this session." else effectiveSessionState.lockReason
+        val effectiveModeEnum = runCatching { AccountMode.valueOf(effectiveSessionState.accountMode) }
+            .getOrDefault(AccountMode.NONE)
         monitorLockActiveCached = effectiveSessionState.isMonitorLockActive
+        propSecondSetupBlockedCached = activeRules.propFirmModeEnabled &&
+            effectiveModeEnum == AccountMode.PROP_FIRM &&
+            effectiveSessionState.setupsUsedSession >= activeRules.setupsPerSession
         lastKnownOpenPositionsCached = effectiveSessionState.lastKnownOpenPositions
         tamperDetectedCached = anchor.tamperDetected
         tamperReasonCached = anchor.tamperReason

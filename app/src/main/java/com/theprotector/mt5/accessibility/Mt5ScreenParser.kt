@@ -35,7 +35,8 @@ object Mt5ScreenParser {
         val text: String,
         val desc: String,
         val className: String,
-        val rect: TouchHoleRect
+        val rect: TouchHoleRect,
+        val isSelected: Boolean = false
     )
 
     fun parseRoot(rootNode: AccessibilityNodeInfo?, nowEpochMs: Long): Mt5Snapshot {
@@ -47,6 +48,7 @@ object Mt5ScreenParser {
         rootNode.getBoundsInScreen(rootRect)
         val screenW = rootRect.width().takeIf { it > 0 } ?: 1080
         val screenH = rootRect.height().takeIf { it > 0 } ?: 2400
+        val isLandscape = rootRect.width() > 0 && rootRect.height() > 0 && rootRect.width() > rootRect.height()
 
         val tokens = mutableListOf<String>()
         val contentDescs = mutableListOf<String>()
@@ -59,12 +61,26 @@ object Mt5ScreenParser {
         val isDrawerOpen = !isManageAccountsScreen && detectDrawerOpen(allLower) && manageAccountsVisibleBounds != null
         val hamburgerBounds = findHamburgerBounds(entries, screenW, screenH)
         val manageAccountsBounds = if (isDrawerOpen) manageAccountsVisibleBounds else null
-        val isNewOrderScreen = detectNewOrderScreen(allLower)
-        val isTradeTab = detectTradeTab(allLower, isNewOrderScreen, tokens)
+        val isCloseOrModifyScreen = detectCloseOrModifyPositionScreen(allLower)
+        val isNewOrderScreen = detectNewOrderScreen(allLower, entries, screenH, isCloseOrModifyScreen)
+        val isTradeTab = detectTradeTab(allLower, isNewOrderScreen, isCloseOrModifyScreen, tokens)
         val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens, contentDescs) else null
 
         if (!isTradeTab) {
             val bottomNavPnl = extractBottomNavFloatingPnl(tokens, contentDescs, entries, screenW, screenH)
+            val monitorLayout = extractMonitorLayout(
+                allLower = allLower,
+                entries = entries,
+                hamburgerBounds = hamburgerBounds,
+                isTradeTab = false,
+                isNewOrderScreen = isNewOrderScreen,
+                isCloseOrModifyScreen = isCloseOrModifyScreen,
+                isDrawerOpen = isDrawerOpen,
+                isManageAccountsScreen = isManageAccountsScreen,
+                hasBottomNavPnl = bottomNavPnl != null,
+                screenW = screenW,
+                screenH = screenH
+            )
             return Mt5Snapshot(
                 isMt5Foreground = true,
                 isTradeTabDetected = false,
@@ -86,7 +102,11 @@ object Mt5ScreenParser {
                 detectedAccountNumber = drawerAccountNumber,
                 detectedManageAccountsScreen = isManageAccountsScreen,
                 hamburgerBounds = hamburgerBounds,
-                manageAccountsBounds = manageAccountsBounds
+                manageAccountsBounds = manageAccountsBounds,
+                quotesNavHole = monitorLayout.quotesNavHole,
+                isQuotesTab = monitorLayout.isQuotesTab,
+                monitorBlockRects = monitorLayout.blockRects,
+                isLandscape = isLandscape
             )
         }
 
@@ -137,6 +157,20 @@ object Mt5ScreenParser {
             else -> null
         }
 
+        val monitorLayout = extractMonitorLayout(
+            allLower = allLower,
+            entries = entries,
+            hamburgerBounds = hamburgerBounds,
+            isTradeTab = true,
+            isNewOrderScreen = isNewOrderScreen,
+            isCloseOrModifyScreen = isCloseOrModifyScreen,
+            isDrawerOpen = isDrawerOpen,
+            isManageAccountsScreen = isManageAccountsScreen,
+            hasBottomNavPnl = false,
+            screenW = screenW,
+            screenH = screenH
+        )
+
         return Mt5Snapshot(
             isMt5Foreground = true,
             isTradeTabDetected = true,
@@ -161,7 +195,11 @@ object Mt5ScreenParser {
             detectedAccountNumber = drawerAccountNumber,
             detectedManageAccountsScreen = isManageAccountsScreen,
             hamburgerBounds = hamburgerBounds,
-            manageAccountsBounds = manageAccountsBounds
+            manageAccountsBounds = manageAccountsBounds,
+            quotesNavHole = monitorLayout.quotesNavHole,
+            isQuotesTab = false,
+            monitorBlockRects = monitorLayout.blockRects,
+            isLandscape = isLandscape
         )
     }
 
@@ -209,13 +247,14 @@ object Mt5ScreenParser {
         if (desc.isNotEmpty()) {
             contentDescs.add(desc)
         }
-        if (rect.width() > 0 && rect.height() > 0 && (text.isNotEmpty() || desc.isNotEmpty() || cls.endsWith("ImageButton") || cls.endsWith("ImageView"))) {
+        if (rect.width() > 0 && rect.height() > 0 && (text.isNotEmpty() || desc.isNotEmpty() || cls.endsWith("ImageButton") || cls.endsWith("ImageView") || cls.endsWith("Button"))) {
             entries.add(
                 NodeEntry(
                     text = text,
                     desc = desc,
                     className = cls,
-                    rect = TouchHoleRect(rect.left, rect.top, rect.right, rect.bottom)
+                    rect = TouchHoleRect(rect.left, rect.top, rect.right, rect.bottom),
+                    isSelected = node.isSelected
                 )
             )
         }
@@ -396,27 +435,96 @@ object Mt5ScreenParser {
             .trim()
     }
 
-    private fun detectNewOrderScreen(allLower: List<String>): Boolean {
+    private fun detectCloseOrModifyPositionScreen(allLower: List<String>): Boolean {
+        if (allLower.any {
+                it.contains("close position") ||
+                    it.startsWith("close #") ||
+                    it.contains("close with loss") ||
+                    it.contains("close with profit") ||
+                    it.contains("close by") ||
+                    it.contains("modify position") ||
+                    it.startsWith("modify #") ||
+                    it.contains("modify order")
+            }
+        ) {
+            return true
+        }
+        val hasModifyBtn = allLower.any { it == "modify" }
+        val hasNewOrderWords = allLower.any {
+            it == "new order" ||
+                it == "buy" ||
+                it == "sell" ||
+                it.startsWith("buy ") ||
+                it.startsWith("sell ") ||
+                it.contains("market execution") ||
+                it.contains("instant execution") ||
+                it.contains("buy by market") ||
+                it.contains("sell by market") ||
+                it.contains("buy limit") ||
+                it.contains("sell limit") ||
+                it.contains("buy stop") ||
+                it.contains("sell stop")
+        }
+        return hasModifyBtn && !hasNewOrderWords
+    }
+
+    private fun detectNewOrderScreen(
+        allLower: List<String>,
+        entries: List<NodeEntry>,
+        screenH: Int,
+        isCloseOrModifyScreen: Boolean
+    ): Boolean {
+        if (isCloseOrModifyScreen) return false
+
+        val isQuotesActionPopup = allLower.any { it == "chart" } &&
+            allLower.any { it.contains("properties") || it.contains("market depth") || it.contains("view mode") }
+
         val hasTitle = allLower.any {
             it == "new order" ||
                 it.contains("market execution") ||
                 it.contains("instant execution") ||
+                it.contains("exchange execution") ||
+                it.contains("request execution") ||
                 it.contains("sell by market") ||
                 it.contains("buy by market") ||
-                it.contains("place order")
+                it.contains("place order") ||
+                it.contains("fill policy")
         }
-        if (hasTitle) return true
+        if (hasTitle && !isQuotesActionPopup) return true
 
-        val hasBuyButton = allLower.any { it == "buy" || it.startsWith("buy ") }
-        val hasSellButton = allLower.any { it == "sell" || it.startsWith("sell ") }
-        val hasSlTpInputs = allLower.any { it == "stop loss" || it == "sl" } &&
-            allLower.any { it == "take profit" || it == "tp" }
-        val hasVolume = allLower.any { it == "volume" || it == "deviation" }
-        return hasBuyButton && hasSellButton && (hasSlTpInputs || hasVolume)
+        val hasPendingOrderType = allLower.any {
+            it == "buy limit" || it == "sell limit" ||
+                it == "buy stop" || it == "sell stop" ||
+                it == "buy stop limit" || it == "sell stop limit"
+        }
+        val hasOrderFields = allLower.any {
+            it == "stop loss" || it == "sl" ||
+                it == "take profit" || it == "tp" ||
+                it == "volume" || it == "deviation" ||
+                it == "price" || it == "place" || it == "expiration"
+        }
+        if (hasPendingOrderType && hasOrderFields) return true
+
+        val buyBtnRegex = Regex("""^buy(?:\s|$)""", RegexOption.IGNORE_CASE)
+        val sellBtnRegex = Regex("""^sell(?:\s|$)""", RegexOption.IGNORE_CASE)
+        // New Order execution buttons sit in the lower half of the screen; top-bar One-Click BUY/SELL on Charts must NOT trigger New Order screen
+        val buyNodes = entries.filter { buyBtnRegex.containsMatchIn(it.text.ifBlank { it.desc }) && it.rect.bottom >= (screenH * 0.50f).toInt() }
+        val sellNodes = entries.filter { sellBtnRegex.containsMatchIn(it.text.ifBlank { it.desc }) && it.rect.bottom >= (screenH * 0.50f).toInt() }
+        if (buyNodes.isNotEmpty() && sellNodes.isNotEmpty()) {
+            val inBottomArea = buyNodes.any { it.rect.bottom >= (screenH * 0.60f).toInt() } &&
+                sellNodes.any { it.rect.bottom >= (screenH * 0.60f).toInt() }
+            if (inBottomArea || hasOrderFields) return true
+        }
+        return false
     }
 
-    private fun detectTradeTab(allLower: List<String>, isNewOrder: Boolean, tokens: List<String>): Boolean {
-        if (isNewOrder) return false
+    private fun detectTradeTab(
+        allLower: List<String>,
+        isNewOrder: Boolean,
+        isCloseOrModifyScreen: Boolean,
+        tokens: List<String>
+    ): Boolean {
+        if (isNewOrder || isCloseOrModifyScreen) return false
         val hasEquity = allLower.any { it.startsWith("equity") }
         val hasFreeMargin = allLower.any { it.contains("free margin") }
         // Explicitly reject MT5 History tab ("History" + "Deposit:" / "Deals"), which also shows "Positions" and "Balance:"
@@ -434,6 +542,200 @@ object Mt5ScreenParser {
         }
         // If user scrolled slightly down in Positions on the Trade tab, Balance/Equity can scroll off while Positions + order rows remain visible
         return hasPositions && tokens.any { sideLotsOnlyRegex.containsMatchIn(it) }
+    }
+
+    private data class MonitorLayoutAnalysis(
+        val isQuotesTab: Boolean,
+        val quotesNavHole: TouchHoleRect?,
+        val blockRects: List<TouchHoleRect>
+    )
+
+    /**
+     * Computes exact touch-blocker rectangles matching the requested Monitor Mode zones,
+     * plus bottom-left Quotes navigation hole & Quotes-tab flag for Multi-Account switching.
+     */
+    private fun extractMonitorLayout(
+        allLower: List<String>,
+        entries: List<NodeEntry>,
+        hamburgerBounds: TouchHoleRect?,
+        isTradeTab: Boolean,
+        isNewOrderScreen: Boolean,
+        isCloseOrModifyScreen: Boolean,
+        isDrawerOpen: Boolean,
+        isManageAccountsScreen: Boolean,
+        hasBottomNavPnl: Boolean,
+        screenW: Int,
+        screenH: Int
+    ): MonitorLayoutAnalysis {
+        val navTopThreshold = (screenH * 0.80f).toInt()
+        val toolbarBottom = hamburgerBounds?.bottom?.coerceIn(
+            (screenH * 0.05f).toInt(),
+            (screenH * 0.14f).toInt()
+        ) ?: (screenH * 0.095f).toInt()
+
+        val isHistoryTab = !isTradeTab && (
+            allLower.any { it == "deals" || it.startsWith("deposit") } ||
+                (allLower.any { it == "history" } && allLower.any { it == "orders" })
+            )
+        val quotesNavNode = entries.lastOrNull { e ->
+            e.rect.top >= navTopThreshold &&
+                (e.text.equals("quotes", ignoreCase = true) || e.desc.equals("quotes", ignoreCase = true))
+        }
+        val chartsNavNode = entries.lastOrNull { e ->
+            e.rect.top >= navTopThreshold &&
+                (e.text.equals("charts", ignoreCase = true) || e.desc.equals("charts", ignoreCase = true))
+        }
+        val quotesSelected = quotesNavNode?.isSelected == true
+        val chartsSelected = chartsNavNode?.isSelected == true
+        val historySelected = entries.any { e ->
+            e.rect.top >= navTopThreshold &&
+                (e.text.equals("history", ignoreCase = true) || e.desc.equals("history", ignoreCase = true)) &&
+                e.isSelected
+        }
+        val messagesSelected = entries.any { e ->
+            e.rect.top >= navTopThreshold &&
+                (e.text.equals("messages", ignoreCase = true) || e.desc.equals("messages", ignoreCase = true)) &&
+                e.isSelected
+        }
+        val hasTimeframe = entries.any { e ->
+            e.rect.top in 0..(toolbarBottom + 80) &&
+                e.text.uppercase() in setOf("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN")
+        }
+
+        val isQuotesTab = !isTradeTab &&
+            !isHistoryTab &&
+            !isNewOrderScreen &&
+            !isCloseOrModifyScreen &&
+            !isDrawerOpen &&
+            !isManageAccountsScreen && (
+                quotesSelected ||
+                    entries.any { e ->
+                        e.rect.top < toolbarBottom + 40 &&
+                            e.text.equals("quotes", ignoreCase = true)
+                    } ||
+                    allLower.any { it.startsWith("spread:") || it == "simple view mode" || it == "advanced view mode" }
+                )
+
+        val isChartsTab = !isTradeTab &&
+            !isHistoryTab &&
+            !isQuotesTab &&
+            !quotesSelected &&
+            !historySelected &&
+            !messagesSelected &&
+            (chartsSelected || hasTimeframe || hasBottomNavPnl)
+
+        val hasBottomNav = quotesNavNode != null || chartsNavNode != null || entries.any { e ->
+            e.rect.top >= navTopThreshold &&
+                e.text.lowercase() in setOf("trade", "history", "messages")
+        }
+        val quotesNavHole = if (hasBottomNav || isTradeTab || isChartsTab || isHistoryTab || isQuotesTab) {
+            val quotesRight = (chartsNavNode?.rect?.left?.minus(16) ?: (screenW * 0.20f).toInt())
+                .coerceIn((screenW * 0.185f).toInt(), (screenW * 0.208f).toInt())
+            val quotesTop = (
+                listOfNotNull(quotesNavNode?.rect?.top, chartsNavNode?.rect?.top).minOrNull()
+                    ?.minus((screenH * 0.055f).toInt())
+                    ?: (screenH * 0.875f).toInt()
+                ).coerceIn((screenH * 0.84f).toInt(), (screenH * 0.92f).toInt())
+            TouchHoleRect(0, quotesTop, quotesRight, screenH)
+        } else {
+            null
+        }
+
+        if (isNewOrderScreen || isCloseOrModifyScreen || isDrawerOpen || isManageAccountsScreen) {
+            return MonitorLayoutAnalysis(
+                isQuotesTab = isQuotesTab,
+                quotesNavHole = quotesNavHole,
+                blockRects = emptyList()
+            )
+        }
+
+        val rects = mutableListOf<TouchHoleRect>()
+
+        val oneClickRegex = Regex("""^(?:sell|buy)(?:\s+[-+\d.,]+|\s*$)""", RegexOption.IGNORE_CASE)
+        val oneClickNodes = if (!isTradeTab && !isHistoryTab) {
+            entries.filter { e ->
+                val label = e.text.ifBlank { e.desc }
+                e.rect.top < (screenH * 0.50f).toInt() &&
+                    e.rect.bottom > (screenH * 0.04f).toInt() &&
+                    oneClickRegex.matches(label)
+            }
+        } else {
+            emptyList()
+        }
+
+        when {
+            isTradeTab -> {
+                val positionsHeaderTop = entries.firstOrNull { e ->
+                    val l = e.text.ifBlank { e.desc }.lowercase()
+                    e.rect.top > toolbarBottom &&
+                        (l == "positions" || l.startsWith("positions:") || l.startsWith("positions("))
+                }?.rect?.top
+                val accountRowsBottom = entries.filter { e ->
+                    val l = e.text.ifBlank { e.desc }.lowercase()
+                    e.rect.top in toolbarBottom..(screenH * 0.36f).toInt() && (
+                        l.startsWith("balance") ||
+                            l.startsWith("equity") ||
+                            l.startsWith("margin") ||
+                            l.startsWith("free margin") ||
+                            l.startsWith("margin level")
+                        )
+                }.maxOfOrNull { it.rect.bottom }
+                val tradeHeaderBottom = when {
+                    positionsHeaderTop != null -> (positionsHeaderTop - 10).coerceAtLeast(toolbarBottom + 12)
+                    accountRowsBottom != null -> (accountRowsBottom + 24).coerceAtLeast(toolbarBottom + 12)
+                    else -> (screenH * 0.21f).toInt()
+                }.coerceIn(toolbarBottom + 12, (screenH * 0.34f).toInt())
+
+                rects.add(TouchHoleRect(0, 0, screenW, tradeHeaderBottom))
+            }
+
+            isChartsTab || oneClickNodes.isNotEmpty() -> {
+                val oneClickBot = oneClickNodes.maxOfOrNull { it.rect.bottom }
+                val chartsHeaderBottom = maxOf(
+                    (screenH * 0.22f).toInt(),
+                    oneClickBot?.plus((screenH * 0.065f).toInt()) ?: 0,
+                    toolbarBottom + (screenH * 0.125f).toInt()
+                ).coerceIn((screenH * 0.19f).toInt(), (screenH * 0.26f).toInt())
+
+                rects.add(TouchHoleRect(0, 0, screenW, chartsHeaderBottom))
+            }
+
+            isQuotesTab -> {
+                val navTop = quotesNavHole?.top ?: (screenH * 0.87f).toInt()
+                rects.add(TouchHoleRect(0, 0, screenW, toolbarBottom + 8))
+                rects.add(TouchHoleRect(0, toolbarBottom + 8, screenW, navTop))
+            }
+        }
+
+        if (quotesNavHole != null) {
+            rects.add(quotesNavHole)
+        }
+
+        for (e in entries) {
+            if (e.rect.top >= navTopThreshold) continue
+            val label = e.text.ifBlank { e.desc }.lowercase()
+            if (label == "new order" ||
+                label == "place order" ||
+                label == "buy by market" ||
+                label == "sell by market"
+            ) {
+                val r = e.rect
+                rects.add(
+                    TouchHoleRect(
+                        left = (r.left - 10).coerceAtLeast(0),
+                        top = (r.top - 10).coerceAtLeast(0),
+                        right = (r.right + 10).coerceAtMost(screenW),
+                        bottom = (r.bottom + 10).coerceAtMost(screenH)
+                    )
+                )
+            }
+        }
+
+        return MonitorLayoutAnalysis(
+            isQuotesTab = isQuotesTab,
+            quotesNavHole = quotesNavHole,
+            blockRects = rects
+        )
     }
 
     /**
