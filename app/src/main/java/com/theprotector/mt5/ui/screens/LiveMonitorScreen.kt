@@ -91,6 +91,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                     if (snap.lastUpdatedEpochMs > 0L) SessionClock.formatDateTimeSast(snap.lastUpdatedEpochMs) else "Never"
                 )
                 InfoRow("Status", state.lastReadError, if (snap.hasAccountData) SafeGreen else EmberAmber)
+                InfoRow("Parser Source", "${snap.source} (${snap.rawNodeCount} nodes)", TextSecondary)
             }
         }
 

@@ -209,6 +209,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
         if (active != null) {
             try {
                 if (active.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
+                    runCatching { active.refresh() }
                     val parsed = Mt5ScreenParser.parseRoot(active, now)
                     primarySnapshot = parsed
                     if (parsed.source != "ACCESSIBILITY_NON_TRADE_TAB") {
@@ -225,6 +226,7 @@ class ProtectorAccessibilityService : AccessibilityService() {
         if (fallbackRoot != null) {
             try {
                 if (fallbackRoot.packageName?.toString() in MONITORED_TRADING_PACKAGES) {
+                    runCatching { fallbackRoot.refresh() }
                     val fallbackParsed = Mt5ScreenParser.parseRoot(fallbackRoot, now)
                     if (primarySnapshot == null || fallbackParsed.source != "ACCESSIBILITY_NON_TRADE_TAB") {
                         return fallbackParsed
@@ -251,7 +253,15 @@ class ProtectorAccessibilityService : AccessibilityService() {
                 if (BuildConfig.IS_ADMIN_BUILD || !app.licenseManager.evaluateTick().isActive) {
                     break
                 }
-                val visiblePkg = findVisibleTradingWindowPackage()
+                val visiblePkg = findVisibleTradingWindowPackage() ?: run {
+                    val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+                    try {
+                        activeRoot?.packageName?.toString()?.takeIf { it in MONITORED_TRADING_PACKAGES }
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        activeRoot?.recycle()
+                    }
+                }
                 if (visiblePkg == null) {
                     app.repository.onTradingAppExitedForeground()
                     break

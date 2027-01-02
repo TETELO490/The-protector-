@@ -25,12 +25,11 @@ object Mt5ScreenParser {
     private val slRegex = Regex("""\bS\s*/\s*L\s*:?\s*([\d\s.,]+)""", RegexOption.IGNORE_CASE)
     private val tpRegex = Regex("""\bT\s*/\s*P\s*:?\s*([\d\s.,]+)""", RegexOption.IGNORE_CASE)
     private val pureMoneyRegex = Regex(
-        """^(?:[-+]\s*)?(?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?$|^\((?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?\)$"""
+        """^(?:[-+]\s*)?(?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[$€£¥R]|\s*[A-Z]{2,5})?$|^(?:[$€£¥R]\s*)?[-+]\s*\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?$|^[A-Z]{2,5}\s*[-+]\s*\d[\d\s,]*(?:[.,]\d{1,2})?$|^\((?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?\)$"""
     )
     private val signedMoneyWithDecimalRegex = Regex(
-        """^[-+]\s*(?:[$€£¥R]\s*)?\d[\d\s,]*[.,]\d{1,2}(?:\s*[A-Z]{2,5})?$|^[-+]?\s*(?:[$€£¥R]\s*)?\d[\d\s,]*[.,]\d{2}\s*[A-Z]{2,5}$|^\(\s*\d[\d\s,]*[.,]\d{1,2}\s*\)$"""
+        """^[-+]\s*(?:[$€£¥R]\s*)?\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[$€£¥R]|\s*[A-Z]{2,5})?$|^(?:[$€£¥R]\s*)?[-+]\s*\d[\d\s,]*(?:[.,]\d{1,2})?(?:\s*[A-Z]{2,5})?$|^[A-Z]{2,5}\s*[-+]\s*\d[\d\s,]*(?:[.,]\d{1,2})?$|^[-+]?\s*(?:[$€£¥R]\s*)?\d[\d\s,]*[.,]\d{2}\s*[A-Z]{2,5}$|^\(\s*\d[\d\s,]*[.,]\d{1,2}\s*\)$"""
     )
-    private val accountNumberTokenRegex = Regex("""(?<![.\d+])(\d{6,12})(?![.\d])""")
 
     private data class NodeEntry(
         val text: String,
@@ -56,9 +55,10 @@ object Mt5ScreenParser {
 
         val allLower = (tokens + contentDescs).map { it.lowercase() }
         val isManageAccountsScreen = detectManageAccountsScreen(allLower)
-        val isDrawerOpen = !isManageAccountsScreen && detectDrawerOpen(allLower)
+        val manageAccountsVisibleBounds = findManageAccountsBounds(entries, screenW)
+        val isDrawerOpen = !isManageAccountsScreen && detectDrawerOpen(allLower) && manageAccountsVisibleBounds != null
         val hamburgerBounds = findHamburgerBounds(entries, screenW, screenH)
-        val manageAccountsBounds = if (isDrawerOpen) findManageAccountsBounds(entries) else null
+        val manageAccountsBounds = if (isDrawerOpen) manageAccountsVisibleBounds else null
         val isNewOrderScreen = detectNewOrderScreen(allLower)
         val isTradeTab = detectTradeTab(allLower, isNewOrderScreen, tokens)
         val drawerAccountNumber = if (isDrawerOpen) extractDrawerAccountNumber(tokens, contentDescs) else null
@@ -91,7 +91,7 @@ object Mt5ScreenParser {
         val freeMarginPair = extractLabeledMoney(tokens, listOf("free margin"))
 
         val positions = extractPositions(tokens)
-        val headerFloatingPnl = extractHeaderFloatingPnl(tokens, entries, positions)
+        val headerFloatingPnl = extractHeaderFloatingPnl(tokens, entries, positions, screenH)
         val positionProfits = positions.mapNotNull { it.profit }
         val computedFloatingPnl = headerFloatingPnl?.first ?: run {
             if (positionProfits.isNotEmpty()) positionProfits.sum() else null
@@ -290,11 +290,13 @@ object Mt5ScreenParser {
         return toolbarBtn?.rect
     }
 
-    private fun findManageAccountsBounds(entries: List<NodeEntry>): TouchHoleRect? {
+    private fun findManageAccountsBounds(entries: List<NodeEntry>, screenW: Int): TouchHoleRect? {
         val match = entries.firstOrNull { e ->
-            e.text.equals("manage accounts", ignoreCase = true) ||
+            (e.text.equals("manage accounts", ignoreCase = true) ||
                 e.desc.equals("manage accounts", ignoreCase = true) ||
-                e.text.lowercase().contains("manage accounts")
+                e.text.lowercase().contains("manage accounts")) &&
+                e.rect.right > 20 &&
+                e.rect.left < screenW - 20
         } ?: return null
         val r = match.rect
         // Full row height & width padding inside the drawer so tapping anywhere on the row works
@@ -371,6 +373,7 @@ object Mt5ScreenParser {
 
     private fun normalizeText(input: String): String {
         return input
+            .replace(Regex("[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]"), "")
             .replace('\u2212', '-') // Unicode minus
             .replace('\u2013', '-') // En dash
             .replace('\u2014', '-') // Em dash
@@ -439,7 +442,12 @@ object Mt5ScreenParser {
             if (excludeContains.any { lower.contains(it) }) continue
 
             val matchedLabel = labels.firstOrNull {
-                lower == it || lower == "$it:" || lower.startsWith("$it:") || lower.startsWith("$it ")
+                lower == it ||
+                    lower == "$it:" ||
+                    lower.startsWith("$it:") ||
+                    lower.startsWith("$it ") ||
+                    lower.startsWith("$it\n") ||
+                    lower.startsWith("$it\r")
             } ?: continue
 
             // Case-insensitive remainder extraction when label & amount share one TextView (e.g. "Balance: 1 250.00")
@@ -451,10 +459,19 @@ object Mt5ScreenParser {
                 if (parsed != null) return parsed to remainder
             }
 
-            // Otherwise check next 1..2 sibling tokens
-            for (offset in 1..2) {
+            // Otherwise check next 1..3 sibling tokens, stopping if another known field label appears
+            for (offset in 1..3) {
                 if (i + offset < tokens.size) {
                     val candidate = tokens[i + offset]
+                    val cLower = candidate.lowercase()
+                    if (cLower.startsWith("balance") ||
+                        cLower.startsWith("equity") ||
+                        cLower.startsWith("margin") ||
+                        cLower.startsWith("free margin") ||
+                        cLower == "positions"
+                    ) {
+                        break
+                    }
                     val parsed = parseMoney(candidate)
                     if (parsed != null) return parsed to candidate
                 }
@@ -466,7 +483,8 @@ object Mt5ScreenParser {
     private fun extractHeaderFloatingPnl(
         tokens: List<String>,
         entries: List<NodeEntry>,
-        positions: List<Mt5Position>
+        positions: List<Mt5Position>,
+        screenH: Int
     ): Pair<Double, String>? {
         // 1. Scan toolbar / top section before "Balance", "Equity", "Margin", or "Positions"
         for (i in tokens.indices) {
@@ -499,11 +517,12 @@ object Mt5ScreenParser {
             }
         }
 
-        // 2. Fallback check in entries top toolbar area (upper 18% of screen) in case contentDesc holds "Trade"
-        for (entry in entries.take(20)) {
+        // 2. Fallback check in entries top toolbar area (upper 24% of screen) in case Drawer/Nav nodes precede toolbar
+        val maxToolbarBottom = (screenH * 0.24f).toInt().coerceAtLeast(420)
+        for (entry in entries) {
             val candidate = entry.text.ifBlank { entry.desc }
             if (candidate.isBlank()) continue
-            if (signedMoneyWithDecimalRegex.matches(candidate) && entry.rect.top < 420) {
+            if (signedMoneyWithDecimalRegex.matches(candidate) && entry.rect.top in 0..maxToolbarBottom) {
                 val parsed = parseMoney(candidate)
                 if (parsed != null) return parsed to candidate
             }
@@ -691,10 +710,16 @@ object Mt5ScreenParser {
             .replace(Regex("""([-+])\s+"""), "$1")
             .trim()
         val match = numberRegex.find(cleaned) ?: return null
-        val compact = match.value.replace(" ", "")
-        // Handle comma as thousands separator vs decimal comma
+        val compact = match.value.replace(Regex("\\s+"), "")
+        // Handle comma as thousands separator vs decimal comma (including European "1.000,50")
         val normalized = when {
-            compact.contains(',') && compact.contains('.') -> compact.replace(",", "")
+            compact.contains(',') && compact.contains('.') -> {
+                if (compact.lastIndexOf(',') > compact.lastIndexOf('.')) {
+                    compact.replace(".", "").replace(",", ".")
+                } else {
+                    compact.replace(",", "")
+                }
+            }
             compact.contains(',') && compact.substringAfterLast(',').length in 1..2 -> compact.replace(",", ".")
             else -> compact.replace(",", "")
         }
