@@ -26,8 +26,7 @@ fun EditionEntryScreen(
     val subscription by app.licenseManager.state.collectAsState()
     var showSubscriptionManager by remember { mutableStateOf(false) }
 
-    // Always require an active Admin-signed Approval Code before the user app can function,
-    // even if Temporary Testing Bypass is enabled.
+    // Always require an active Admin-signed Approval Code before the user app can function.
     if (!subscription.isActive || showSubscriptionManager) {
         SubscriptionScreen(
             subscription = subscription,

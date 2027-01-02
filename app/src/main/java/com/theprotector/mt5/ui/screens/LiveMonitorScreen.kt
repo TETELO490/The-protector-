@@ -68,7 +68,7 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
             fontFamily = FontFamily.Monospace
         )
 
-        if (state.testingBypassEnabled || !state.permissions.overlayGranted || !state.permissions.accessibilityEnabled) {
+        if (!state.permissions.overlayGranted || !state.permissions.accessibilityEnabled) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -82,13 +82,6 @@ fun LiveMonitorScreen(state: ProtectorUiState) {
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    if (state.testingBypassEnabled) {
-                        Text(
-                            "• TEST BYPASS is ON — alarms, countdown warnings, and MT5/MT4 locks are PAUSED. Tap Clear at the top bar to test real warnings/locks.",
-                            color = TextPrimary,
-                            fontSize = 12.sp
-                        )
-                    }
                     if (!state.permissions.overlayGranted) {
                         Text(
                             "• Display Over Other Apps permission is OFF — countdown banner and lock screens cannot appear over MT5/MT4.",

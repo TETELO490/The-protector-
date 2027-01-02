@@ -42,7 +42,6 @@ data class AnchorData(
     val pendingTier2Json: String = "",
     val pendingSessionTimesJson: String = "",
     val guardControlsJson: String = "",
-    val testingBypassEnabled: Boolean = false,
     val appLockEnabled: Boolean = false,
     val appLockMt5Enabled: Boolean = true,
     val appLockMethod: String = "BOTH",
@@ -80,7 +79,6 @@ class ProtectorDataStore(private val context: Context) {
         val PENDING_TIER2_JSON = stringPreferencesKey("tier2_pending_map_json")
         val PENDING_SESSION_TIMES_JSON = stringPreferencesKey("tier1_session_times_json")
         val GUARD_CONTROLS_JSON = stringPreferencesKey("tier1_guards_json")
-        val TESTING_BYPASS = booleanPreferencesKey("testing_bypass_enabled")
         val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
         val APP_LOCK_MT5_ENABLED = booleanPreferencesKey("app_lock_mt5_enabled")
         val APP_LOCK_METHOD = stringPreferencesKey("app_lock_method")
@@ -114,7 +112,6 @@ class ProtectorDataStore(private val context: Context) {
             pendingTier2Json = p[Keys.PENDING_TIER2_JSON] ?: "",
             pendingSessionTimesJson = p[Keys.PENDING_SESSION_TIMES_JSON] ?: "",
             guardControlsJson = p[Keys.GUARD_CONTROLS_JSON] ?: "",
-            testingBypassEnabled = p[Keys.TESTING_BYPASS] ?: false,
             appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
             appLockMt5Enabled = p[Keys.APP_LOCK_MT5_ENABLED] ?: true,
             appLockMethod = p[Keys.APP_LOCK_METHOD] ?: "BOTH",
@@ -159,12 +156,6 @@ class ProtectorDataStore(private val context: Context) {
     suspend fun setAccessibilityWasEnabled(enabled: Boolean) {
         context.protectorPrefs.edit { p ->
             p[Keys.ACCESSIBILITY_WAS_ENABLED] = enabled
-        }
-    }
-
-    suspend fun setTestingBypass(enabled: Boolean) {
-        context.protectorPrefs.edit { p ->
-            p[Keys.TESTING_BYPASS] = enabled
         }
     }
 

@@ -15,8 +15,6 @@ interface GuardViewProps {
   onSyncNetworkUtc: () => Promise<boolean>;
   onSaveGuardProtection: (key: GuardControlKey, turnOn: boolean) => { ok: boolean; message: string };
   onCancelPendingGuardProtection: (key: GuardControlKey) => void;
-  onSetTestingBypass: (enabled: boolean) => void;
-  onApplyAllPendingNow: () => string;
   onOpenSetup: () => void;
 }
 
@@ -28,13 +26,10 @@ export function GuardView({
   onSyncNetworkUtc,
   onSaveGuardProtection,
   onCancelPendingGuardProtection,
-  onSetTestingBypass,
-  onApplyAllPendingNow,
   onOpenSetup,
 }: GuardViewProps) {
   const [feedbackMap, setFeedbackMap] = useState<Partial<Record<GuardControlKey, string>>>({});
   const [syncMessage, setSyncMessage] = useState('');
-  const [bypassMessage, setBypassMessage] = useState('');
 
   const handleSync = async () => {
     setSyncMessage('Syncing UTC...');
@@ -53,77 +48,6 @@ export function GuardView({
           No unlock windows and no confirmation step. Turning a protection ON applies immediately. Saving a protection OFF starts a 24-hour countdown and applies automatically when it reaches 00:00:00.
         </p>
       </div>
-
-      {/* Temporary Testing Bypass (Default OFF — easy to clear or remove later) */}
-      <section
-        className={`rounded-xl backdrop-blur-[2px] border p-6 space-y-4 ${
-          state.testingBypassEnabled
-            ? 'bg-[#211A0E]/85 border-[#FFAB40]'
-            : 'bg-[#090B0F]/56 border-dashed border-[#FFAB40]/45'
-        }`}
-      >
-        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 border-b border-[#283040] pb-3">
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-[#FFAB40]">
-              Temporary Testing Bypass
-            </h2>
-            <p className="text-xs text-[#CBD5E1] max-w-2xl leading-relaxed">
-              {state.testingBypassEnabled
-                ? 'ACTIVE — All Guard event logs are paused, locks and overlays are bypassed, and you can apply pending rules instantly for testing. Admin app approval is always required on Android. Clear this bypass when finished.'
-                : 'OFF — Real protection and Guard logging are active. Turn this ON only while testing to pause all logging and bypass locks and setup gates. Admin app approval is always required on Android.'}
-            </p>
-          </div>
-          <span
-            className={`text-xs font-mono-tabular font-bold whitespace-nowrap shrink-0 ${
-              state.testingBypassEnabled ? 'text-[#FFAB40]' : 'text-[#2ECC71]'
-            }`}
-          >
-            {state.testingBypassEnabled ? 'ACTIVE (LOGS PAUSED)' : 'OFF (PROTECTED)'}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap gap-3">
-          {state.testingBypassEnabled ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  onSetTestingBypass(false);
-                  setBypassMessage('Testing bypass cleared — full protection and logging restored.');
-                }}
-                className="min-h-[42px] px-5 py-2 rounded-lg bg-[#2ECC71] text-black text-xs font-bold hover:bg-[#27AE60] transition-colors cursor-pointer"
-              >
-                Clear Bypass &amp; Restore Protection
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const msg = onApplyAllPendingNow();
-                  setBypassMessage(msg);
-                }}
-                className="min-h-[42px] px-5 py-2 rounded-lg bg-[#FFAB40] text-black text-xs font-bold hover:bg-[#FFB74D] transition-colors cursor-pointer"
-              >
-                Apply All Pending Changes Now
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                onSetTestingBypass(true);
-                setBypassMessage('Testing bypass enabled — no new events will be logged until cleared.');
-              }}
-              className="min-h-[42px] px-5 py-2 rounded-lg bg-[#1B202B] border border-[#FFAB40]/70 text-[#FFAB40] text-xs font-bold hover:bg-[#FFAB40]/10 transition-colors cursor-pointer"
-            >
-              Enable Testing Bypass
-            </button>
-          )}
-        </div>
-
-        {bypassMessage && (
-          <p className="text-xs text-[#FFAB40] font-medium">{bypassMessage}</p>
-        )}
-      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
         {/* Security & Network Time Integrity */}

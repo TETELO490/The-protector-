@@ -172,7 +172,7 @@ fun ProtectorRootUi(
         return
     }
 
-    val mustShowSetup = showChecklistOverlay || (!state.testingBypassEnabled && (!state.protectionStarted || !state.permissions.requiredReady))
+    val mustShowSetup = showChecklistOverlay || !state.protectionStarted || !state.permissions.requiredReady
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // Exact user-provided lion shield image framed completely (not cropped) like preview
@@ -207,14 +207,14 @@ fun ProtectorRootUi(
                     SetupPermissionsScreen(
                         permissions = state.permissions,
                         protectionStarted = state.protectionStarted,
-                        allowBackWithoutPermissions = state.testingBypassEnabled,
+                        allowBackWithoutPermissions = false,
                         onBackToApp = { showChecklistOverlay = false },
                         onRequestNotificationRuntime = onRequestNotificationPermission,
                         onStartProtection = {
                             scope.launch {
                                 val ok = app.repository.markProtectionStarted()
                                 if (ok) {
-                                    if (app.licenseManager.isActive() && !state.testingBypassEnabled) {
+                                    if (app.licenseManager.isActive()) {
                                         ProtectorForegroundService.start(app)
                                     }
                                     showChecklistOverlay = false

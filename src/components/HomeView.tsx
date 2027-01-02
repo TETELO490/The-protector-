@@ -30,13 +30,11 @@ export function HomeView({
   const missingCorePerms =
     !state.permissions.accessibilityEnabled || !state.permissions.overlayGranted;
 
-  const protectionStatus = state.testingBypassEnabled
-    ? 'Testing Bypass ON'
-    : missingCorePerms
-      ? 'Permissions Required'
-      : isClosed
-        ? 'MT5 Locked — Outside Session'
-        : 'Active Watching';
+  const protectionStatus = missingCorePerms
+    ? 'Permissions Required'
+    : isClosed
+      ? 'MT5 Locked — Outside Session'
+      : 'Active Watching';
 
   return (
     <div className="space-y-8">
@@ -60,7 +58,7 @@ export function HomeView({
       </div>
 
       {/* Warning Notice if Core Permissions Off */}
-      {missingCorePerms && !state.testingBypassEnabled && (
+      {missingCorePerms && (
         <div className="rounded-xl bg-[#1B1416] border border-[#FF4D4F]/45 p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-sm font-semibold text-[#FF4D4F]">
@@ -128,21 +126,15 @@ export function HomeView({
           <div className="text-xs text-[#94A3B8]">Protection Status</div>
           <div
             className={`text-lg font-bold leading-snug ${
-              state.testingBypassEnabled
-                ? 'text-[#FFAB40]'
-                : missingCorePerms || isClosed
-                  ? 'text-[#FFAB40]'
-                  : 'text-[#2ECC71]'
+              missingCorePerms || isClosed ? 'text-[#FFAB40]' : 'text-[#2ECC71]'
             }`}
           >
             {protectionStatus}
           </div>
           <div className="text-xs text-[#64748B] tabular-nums">
-            {state.testingBypassEnabled
-              ? 'Logs & locks paused for testing'
-              : Object.values(state.guardControls).some((c) => c.pendingOff)
-                ? 'Tier 1 pending change active'
-                : 'Anti-bypass lock armed'}
+            {Object.values(state.guardControls).some((c) => c.pendingOff)
+              ? 'Tier 1 pending change active'
+              : 'Anti-bypass lock armed'}
           </div>
         </div>
       </div>

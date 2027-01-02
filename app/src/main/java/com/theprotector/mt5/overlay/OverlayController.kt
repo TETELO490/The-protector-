@@ -118,9 +118,15 @@ class OverlayController(
 
         // Update existing view in place when same overlay type is active to prevent flicker
         if (currentView != null && monitorViews.isEmpty() && currentType == decision.type) {
-            bannerTitleView?.text = decision.title
-            bannerMessageView?.text = decision.message
-            bannerSecondaryView?.text = decision.secondaryText
+            if (bannerTitleView?.text?.toString() != decision.title) {
+                bannerTitleView?.text = decision.title
+            }
+            if (bannerMessageView?.text?.toString() != decision.message) {
+                bannerMessageView?.text = decision.message
+            }
+            if (bannerSecondaryView?.text?.toString() != decision.secondaryText) {
+                bannerSecondaryView?.text = decision.secondaryText
+            }
             updateCountdownView(decision)
             return
         }
@@ -856,6 +862,8 @@ class OverlayController(
         root.addView(bgImage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val scrim = View(context).apply {
             setBackgroundColor(Color.parseColor("#B0050608"))
+            isClickable = true
+            setOnTouchListener { _, _ -> true }
         }
         root.addView(scrim, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 

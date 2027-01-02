@@ -323,15 +323,23 @@ object DisciplineEngine {
         // 5. Account / Risk Limit Rule
         val riskLimit = abs(rules.propRiskUsd)
         val eps = 1e-4
-        val singlePosBreach = snapshot.positions.any { (it.profit ?: 0.0) <= -riskLimit + eps }
-        val totalPnlBreach = currentPnl != null && currentPnl <= -riskLimit + eps
+        val hasOpenTradeForFloatingRisk = if (tradeTabConfirmed) {
+            (currentPositionsCount ?: 0) > 0
+        } else {
+            (snapshot.detectedPositionCount ?: 0) > 0
+        }
+        val singlePosBreach = hasOpenTradeForFloatingRisk &&
+            snapshot.positions.any { (it.profit ?: 0.0) <= -riskLimit + eps }
+        val totalPnlBreach = hasOpenTradeForFloatingRisk &&
+            currentPnl != null && currentPnl <= -riskLimit + eps
         val tradeCountDecreasedNow = tradeTabConfirmed && currentPositionsCount != null &&
+            previous.lastKnownOpenPositions > 0 &&
             currentPositionsCount < previous.lastKnownOpenPositions
         val realisedLossBreach = tradeTabConfirmed &&
             prevBalance != null &&
             currentBalance != null &&
             (prevBalance - currentBalance) >= riskLimit - eps &&
-            (tradeCountDecreasedNow || previous.hadOpenTradeSession || previous.lastKnownOpenPositions > 0)
+            tradeCountDecreasedNow
 
         if (lockImmediatelyOnRiskBreach) {
             if (livePnlConfirmed && !state.isSessionLocked && (totalPnlBreach || singlePosBreach || realisedLossBreach)) {

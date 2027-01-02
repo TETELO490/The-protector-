@@ -316,7 +316,6 @@ data class ProtectorUiState(
     val uninstallLock: UninstallLockState = UninstallLockState(),
     val timeIntegrity: TimeIntegrityState = TimeIntegrityState(),
     val protectionStarted: Boolean = false,
-    val testingBypassEnabled: Boolean = false,
     val appLock: AppLockState = AppLockState(),
     val multiAccountModeEnabled: Boolean = false,
     val registeredAccounts: List<RegisteredTradingAccount> = emptyList(),

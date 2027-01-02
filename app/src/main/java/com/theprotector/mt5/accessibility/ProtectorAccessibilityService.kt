@@ -134,14 +134,18 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 1c. Ignore transient SystemUI (status bar, volume bar, shade, nav gestures) & keyboard/IME events
+        // 1c. Ignore transient SystemUI (status bar, volume bar, shade, nav gestures), Android system & keyboard/IME events
         val pkgLower = pkg.lowercase()
         if (pkgLower == "com.android.systemui" ||
+            pkgLower == "android" ||
             pkgLower.contains("inputmethod") ||
             pkgLower.contains("honeyboard") ||
             pkgLower.contains("gboard") ||
             pkgLower.contains("swiftkey") ||
-            pkgLower.contains(".ime")
+            pkgLower.contains(".ime") ||
+            pkgLower.contains("cocktailbarservice") ||
+            pkgLower.contains("sidegesturepad") ||
+            pkgLower.contains("onehandoperation")
         ) {
             return
         }
@@ -150,12 +154,17 @@ class ProtectorAccessibilityService : AccessibilityService() {
         val visibleTradingPkg = findVisibleTradingWindowPackage()
         val isTradingEvent = pkg in MONITORED_TRADING_PACKAGES
         if (!isTradingEvent && visibleTradingPkg == null) {
-            // While a full-screen lock overlay is covering MT5, only clear it when the user genuinely
-            // switches to another app (TYPE_WINDOW_STATE_CHANGED), never on noisy content/window events
-            // emitted because our own overlay took focus over MT5.
+            // While a full-screen lock overlay (e.g. MODE_PROMPT, APP_LOCK_MT5) is covering MT5,
+            // Android often hides occluded MT5 from getWindows(). Only clear the overlay when a real
+            // non-trading app (e.g. Home Launcher, Chrome) genuinely enters the foreground.
             val overlayActive = app.repository.isFullLockOverlayActive()
-            if (overlayActive && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                return
+            if (overlayActive) {
+                if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    app.repository.isFullOverlayJustSettling() ||
+                    !hasOtherRealAppWindowInForeground(pkg)
+                ) {
+                    return
+                }
             }
             stopLivePolling()
             scope.launch {
@@ -184,7 +193,14 @@ class ProtectorAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 3. Throttle noisy content changes while keeping window state/clicks/Monitor Lock instantaneous
+        // 3. While an opaque modal overlay (MODE_PROMPT, APP_LOCK_MT5, etc.) covers MT5,
+        // don't churn accessibility tree parses behind it; keep Multi-Account cutouts & rotation active.
+        if (app.repository.isOpaqueModalOverlayActive()) {
+            ensureLivePolling(app)
+            return
+        }
+
+        // Throttle noisy content changes while keeping window state/clicks/Monitor Lock instantaneous
         val noNewTradesActive = app.repository.isNoNewTradesAllowedSync()
         val contentThrottleMs = when {
             noNewTradesActive -> 40L
@@ -285,10 +301,23 @@ class ProtectorAccessibilityService : AccessibilityService() {
                     }
                 }
                 if (visiblePkg == null) {
+                    val overlayActive = app.repository.isFullLockOverlayActive()
+                    if (overlayActive && !hasOtherRealAppWindowInForeground(null)) {
+                        // Full-screen overlay (MODE_PROMPT / APP_LOCK_MT5) is covering MT5 cleanly; wait without flickering
+                        if (app.repository.isPortraitOnlyLockActive() &&
+                            app.repository.evaluatePortraitOnlyLockSync(null) == null
+                        ) {
+                            app.repository.tick(true)
+                        }
+                        continue
+                    }
                     app.repository.onTradingAppExitedForeground()
                     break
                 }
                 if (app.repository.evaluateHardLockSync() != null) {
+                    continue
+                }
+                if (app.repository.isOpaqueModalOverlayActive()) {
                     continue
                 }
                 val now = System.currentTimeMillis()
@@ -339,6 +368,51 @@ class ProtectorAccessibilityService : AccessibilityService() {
             null
         } catch (_: Exception) {
             null
+        }
+    }
+
+    /**
+     * Checks whether a genuine non-Protector, non-MT5 application (such as Home Launcher or another app)
+     * is currently visible in Accessibility windows, distinguishing real app switches from transient
+     * overlay occlusion.
+     */
+    private fun hasOtherRealAppWindowInForeground(eventPkg: String?): Boolean {
+        fun isTransientPkg(p: String): Boolean {
+            val lower = p.lowercase()
+            return lower == packageName.lowercase() ||
+                lower in MONITORED_TRADING_PACKAGES ||
+                lower == "com.android.systemui" ||
+                lower == "android" ||
+                lower.contains("inputmethod") ||
+                lower.contains("honeyboard") ||
+                lower.contains("gboard") ||
+                lower.contains("swiftkey") ||
+                lower.contains(".ime") ||
+                lower.contains("cocktailbarservice") ||
+                lower.contains("sidegesturepad") ||
+                lower.contains("onehandoperation")
+        }
+        return try {
+            val allWindows = windows ?: return (eventPkg != null && !isTransientPkg(eventPkg))
+            val bounds = android.graphics.Rect()
+            for (win in allWindows) {
+                if (win.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                win.getBoundsInScreen(bounds)
+                if (bounds.width() < 200 || bounds.height() < 200) continue
+                val root = win.root ?: continue
+                try {
+                    val winPkg = root.packageName?.toString().orEmpty()
+                    if (winPkg.isNotBlank() && !isTransientPkg(winPkg)) {
+                        return true
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    root.recycle()
+                }
+            }
+            false
+        } catch (_: Exception) {
+            eventPkg != null && !isTransientPkg(eventPkg)
         }
     }
 

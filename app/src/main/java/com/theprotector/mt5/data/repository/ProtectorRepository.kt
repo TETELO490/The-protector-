@@ -114,9 +114,6 @@ class ProtectorRepository(private val context: Context) {
     private var lastNetworkSyncAttemptElapsedMs: Long = 0L
 
     @Volatile
-    private var testingBypassCached: Boolean = false
-
-    @Volatile
     private var protectionStartedCached: Boolean = false
 
     @Volatile
@@ -268,6 +265,9 @@ class ProtectorRepository(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var lastFullOverlayShownElapsedMs: Long = 0L
+
     fun isFullLockOverlayActive(): Boolean {
         return when (currentOverlayType) {
             OverlayType.ACCESSIBILITY_OFF_LOCK,
@@ -285,6 +285,28 @@ class ProtectorRepository(private val context: Context) {
             OverlayType.PORTRAIT_ONLY_LOCK -> true
             else -> false
         }
+    }
+
+    fun isPortraitOnlyLockActive(): Boolean = currentOverlayType == OverlayType.PORTRAIT_ONLY_LOCK
+
+    fun isOpaqueModalOverlayActive(): Boolean {
+        return when (currentOverlayType) {
+            OverlayType.ACCESSIBILITY_OFF_LOCK,
+            OverlayType.SETTINGS_PROTECT_BLOCK,
+            OverlayType.TIME_TAMPER_LOCK,
+            OverlayType.OUTSIDE_SESSION_LOCK,
+            OverlayType.SESSION_FULL_LOCK,
+            OverlayType.MODE_PROMPT,
+            OverlayType.MONITOR_NEW_ORDER_BLOCK,
+            OverlayType.PROP_SECOND_SETUP_BLOCK,
+            OverlayType.APP_LOCK_MT5 -> true
+            else -> false
+        }
+    }
+
+    fun isFullOverlayJustSettling(): Boolean {
+        val last = lastFullOverlayShownElapsedMs
+        return last > 0L && (SessionClock.elapsedRealtime() - last) < 650L
     }
 
     private fun isAppLockRequiredForMt5(): Boolean {
@@ -638,7 +660,7 @@ class ProtectorRepository(private val context: Context) {
      * Ensures MetaTrader cannot receive even a single tap when the session is closed or locked.
      */
     fun evaluateHardLockSync(): OverlayDecision? {
-        if (testingBypassCached || !protectionStartedCached) return null
+        if (!protectionStartedCached) return null
         val app = context.applicationContext as? ProtectorApp
         if (app?.isLicenseInitializedAndActive() != true) return null
 
@@ -697,18 +719,17 @@ class ProtectorRepository(private val context: Context) {
     }
 
     fun isNoNewTradesAllowedSync(): Boolean {
-        if (testingBypassCached || !protectionStartedCached) return false
+        if (!protectionStartedCached) return false
         val app = context.applicationContext as? ProtectorApp
         if (app?.isLicenseInitializedAndActive() != true) return false
         return monitorLockActiveCached || propSecondSetupBlockedCached
     }
 
     fun evaluatePortraitOnlyLockSync(snapshot: Mt5Snapshot? = null): OverlayDecision? {
-        if (testingBypassCached || !protectionStartedCached) return null
+        if (!protectionStartedCached) return null
         val app = context.applicationContext as? ProtectorApp
         if (app?.isLicenseInitializedAndActive() != true) return null
-        val landscape = snapshot?.isLandscape == true || overlayController.isDeviceLandscape()
-        if (!landscape) return null
+        if (!overlayController.isDeviceLandscape()) return null
         return OverlayDecision(
             type = OverlayType.PORTRAIT_ONLY_LOCK,
             title = "Portrait Mode Only",
@@ -791,12 +812,7 @@ class ProtectorRepository(private val context: Context) {
     suspend fun initialize() {
         // Evaluate local state & arm volatile caches FIRST (0ms network wait on startup/reboot)
         mutex.withLock {
-            var anchor = dataStore.getAnchor()
-            if (anchor.testingBypassEnabled) {
-                dataStore.setTestingBypass(false)
-                anchor = dataStore.getAnchor()
-            }
-            testingBypassCached = false
+            val anchor = dataStore.getAnchor()
             val nowElapsed = SessionClock.elapsedRealtime()
             val bootCount = SessionClock.getBootCount(context)
             val trustedMs = computeAndRecordClockAnchor(
@@ -861,7 +877,7 @@ class ProtectorRepository(private val context: Context) {
      * coroutines, so GLOBAL_ACTION_HOME / overlay can fire instantaneously on Android 12-15.
      */
     fun isProtectedScreenCurrentlyBlocked(reason: String): Boolean {
-        if (TESTING_EASY_UNINSTALL_MODE || testingBypassCached || !protectionStartedCached) return false
+        if (TESTING_EASY_UNINSTALL_MODE || !protectionStartedCached) return false
         val app = context.applicationContext as? ProtectorApp
         if (app?.isLicenseInitializedAndActive() != true) return false
         return resolveGuardControlForSettingsReason(reason, guardControlsCached) != null
@@ -945,19 +961,18 @@ class ProtectorRepository(private val context: Context) {
 
     suspend fun onAccessibilityStateChanged(enabled: Boolean) = mutex.withLock {
         val anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
         val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson)
-        val disableProtActive = !TESTING_EASY_UNINSTALL_MODE && (guards[BypassRequestType.DISABLE_ACCESSIBILITY]?.active ?: true)
-        if (!anchor.testingBypassEnabled && !enabled && anchor.protectionStarted && disableProtActive) {
+        val disableAccProtActive = !TESTING_EASY_UNINSTALL_MODE && (guards[BypassRequestType.DISABLE_ACCESSIBILITY]?.active ?: true)
+        if (!enabled && anchor.protectionStarted && disableAccProtActive) {
             AlertNotifier.showAccessibilityOffNotification(context)
             logEvent(
                 category = "TAMPER",
                 message = "Accessibility Service was turned OFF while protection is active",
                 epochMs = System.currentTimeMillis()
             )
-        } else if (enabled || anchor.testingBypassEnabled) {
+        } else if (enabled) {
             AlertNotifier.clearAccessibilityOffNotification(context)
-            if (enabled && !anchor.accessibilityWasEnabled) {
+            if (!anchor.accessibilityWasEnabled) {
                 logEvent(
                     category = "SYSTEM",
                     message = "Accessibility Service connected and watching MT5/MT4 + Settings",
@@ -971,8 +986,6 @@ class ProtectorRepository(private val context: Context) {
 
     suspend fun onTimeChangedBroadcast(action: String) = mutex.withLock {
         val anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
-        if (anchor.testingBypassEnabled) return@withLock
         val nowWall = System.currentTimeMillis()
         val nowElapsed = SessionClock.elapsedRealtime()
         val bootCount = SessionClock.getBootCount(context)
@@ -1263,134 +1276,6 @@ class ProtectorRepository(private val context: Context) {
         evaluateLocked(null, null, null)
     }
 
-    suspend fun setTestingBypass(enabled: Boolean) = mutex.withLock {
-        val app = context.applicationContext as? ProtectorApp
-        if (enabled && app?.isLicenseInitializedAndActive() != true) {
-            return@withLock
-        }
-        testingBypassCached = enabled
-        dataStore.setTestingBypass(enabled)
-        if (enabled) {
-            blockedSettingsReason = null
-            currentOverlayType = OverlayType.NONE
-            AlertNotifier.clearAccessibilityOffNotification(context)
-            mainHandler.post {
-                overlayController.removeOverlay()
-            }
-        } else {
-            val perms = PermissionChecker.checkAll(context)
-            if (app?.isLicenseInitializedAndActive() == true &&
-                (perms.requiredReady || dataStore.getAnchor().protectionStarted)
-            ) {
-                com.theprotector.mt5.service.ProtectorForegroundService.start(context)
-            }
-        }
-        evaluateLocked(null, null, null)
-    }
-
-    suspend fun applyAllPendingNowForTesting(): String = mutex.withLock {
-        val anchor = dataStore.getAnchor()
-        if (!anchor.testingBypassEnabled) {
-            return@withLock "Enable Temporary Testing Bypass first."
-        }
-        val nowElapsed = SessionClock.elapsedRealtime()
-        val bootCount = SessionClock.getBootCount(context)
-        val trustedMs = trustedNowLocked(anchor, nowElapsed, bootCount)
-        ensureDefaultActiveRules(SessionClock.todayDateSast(trustedMs), trustedMs)
-
-        var appliedCount = 0
-        var activeEntity = dao.getRules("ACTIVE")
-
-        // 1. Apply pending Session Times immediately
-        val pendingSession = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson)
-        if (pendingSession != null) {
-            activeEntity = activeEntity?.copy(
-                londonStart = pendingSession.londonStart,
-                londonEnd = pendingSession.londonEnd,
-                newYorkStart = pendingSession.newYorkStart,
-                newYorkEnd = pendingSession.newYorkEnd,
-                updatedAtEpochMs = trustedMs
-            )
-            dataStore.savePendingSessionTimes(null)
-            appliedCount += 1
-        }
-
-        // 2. Apply all pending Tier 2 settings immediately
-        val pendingMap = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json)
-        if (pendingMap.isNotEmpty()) {
-            val initialEntity = activeEntity
-            if (initialEntity != null) {
-                var acc: RulesEntity = initialEntity
-                for ((_, item) in pendingMap) {
-                    acc = applyTier2ItemToEntity(acc, item, trustedMs)
-                    appliedCount += 1
-                }
-                activeEntity = acc
-            }
-            dataStore.savePendingTier2Map(emptyMap())
-        }
-
-        val finalEntity = activeEntity
-        if (finalEntity != null && appliedCount > 0) {
-            dao.upsertRules(finalEntity)
-        }
-
-        // 3. Apply all pending Tier 1 Guard control changes immediately
-        val guards = ProtectorDataStore.parseGuardControls(anchor.guardControlsJson).toMutableMap()
-        var guardsChanged = false
-        for (type in GUARD_CONTROL_TYPES) {
-            val g = guards[type] ?: continue
-            if (!g.pendingOff) continue
-            guardsChanged = true
-            appliedCount += 1
-            if (type == BypassRequestType.TIME_CHANGE) {
-                guards[type] = GuardControlState(type = type, active = true)
-                dataStore.saveClockAnchor(
-                    wallMs = trustedMs,
-                    elapsedMs = nowElapsed,
-                    bootCount = bootCount,
-                    networkSynced = anchor.networkTimeSynced,
-                    networkSource = anchor.networkSource,
-                    tamperDetected = false,
-                    tamperReason = ""
-                )
-            } else {
-                guards[type] = GuardControlState(
-                    type = type,
-                    active = false,
-                    pendingOff = false,
-                    savedAtEpochMs = trustedMs,
-                    savedAtSast = SessionClock.formatDateTimeSast(trustedMs)
-                )
-            }
-        }
-        if (guardsChanged) {
-            guardControlsCached = guards.toMap()
-            dataStore.saveGuardControls(guards)
-        }
-
-        // 4. Apply pending FOMO OFF immediately
-        if (anchor.fomoPendingOff) {
-            dataStore.setFomoState(
-                enabled = false,
-                pendingOff = false,
-                savedAtEpochMs = 0L,
-                savedAtSast = "",
-                pendingOffDateSast = "",
-                pendingOffEpochMs = 0L,
-                pendingOffLabelSast = ""
-            )
-            appliedCount += 1
-        }
-
-        evaluateLocked(null, null, null)
-        return@withLock if (appliedCount > 0) {
-            "Applied $appliedCount pending change${if (appliedCount == 1) "" else "s"} immediately (unlogged)."
-        } else {
-            "No pending changes to apply."
-        }
-    }
-
     suspend fun logSystemEvent(category: String, message: String) = mutex.withLock {
         logEvent(category, message, System.currentTimeMillis())
     }
@@ -1420,12 +1305,11 @@ class ProtectorRepository(private val context: Context) {
         val netResult = NetworkTimeSync.fetchNetworkUtcEpochMs() ?: return false
         return mutex.withLock {
             val anchor = dataStore.getAnchor()
-            testingBypassCached = anchor.testingBypassEnabled
             val nowWall = System.currentTimeMillis()
             val bootCount = SessionClock.getBootCount(context)
 
             val wallSkewMs = kotlin.math.abs(nowWall - netResult.epochMs)
-            val skewed = !anchor.testingBypassEnabled && wallSkewMs > SessionClock.DRIFT_THRESHOLD_MS
+            val skewed = wallSkewMs > SessionClock.DRIFT_THRESHOLD_MS
             val tamperDetected = anchor.tamperDetected || skewed
             val reason = when {
                 skewed -> "Phone clock differs from network UTC by ${wallSkewMs / 1000L}s (${netResult.sourceHost})"
@@ -1460,7 +1344,6 @@ class ProtectorRepository(private val context: Context) {
         accessibilityOverride: Boolean?
     ) {
         var anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
         val nowWall = System.currentTimeMillis()
         val nowElapsed = SessionClock.elapsedRealtime()
         val bootCount = SessionClock.getBootCount(context)
@@ -1471,7 +1354,6 @@ class ProtectorRepository(private val context: Context) {
         promoteDueChangesLocked(trustedMs, nowElapsed, bootCount)
 
         anchor = dataStore.getAnchor()
-        testingBypassCached = anchor.testingBypassEnabled
         val activeRules = loadActiveRules()
         val pendingTier2Map = ProtectorDataStore.parsePendingTier2Map(anchor.pendingTier2Json)
         val rawPendingSession = ProtectorDataStore.parsePendingSessionTimes(anchor.pendingSessionTimesJson)
@@ -1518,15 +1400,15 @@ class ProtectorRepository(private val context: Context) {
         val effectiveAccessibility = accessibilityOverride ?: perms.accessibilityEnabled
         val disableAccProtOn = !TESTING_EASY_UNINSTALL_MODE && (guardsWithRemaining[BypassRequestType.DISABLE_ACCESSIBILITY]?.active ?: true)
 
-        if (!anchor.testingBypassEnabled && anchor.protectionStarted && !effectiveAccessibility && disableAccProtOn) {
+        if (anchor.protectionStarted && !effectiveAccessibility && disableAccProtOn) {
             AlertNotifier.showAccessibilityOffNotification(context)
             if (anchor.accessibilityWasEnabled) {
                 logEvent("TAMPER", "Accessibility Service detected OFF", trustedMs)
                 dataStore.setAccessibilityWasEnabled(false)
             }
-        } else if (effectiveAccessibility || anchor.testingBypassEnabled) {
+        } else if (effectiveAccessibility) {
             AlertNotifier.clearAccessibilityOffNotification(context)
-            if (effectiveAccessibility && !anchor.accessibilityWasEnabled) {
+            if (!anchor.accessibilityWasEnabled) {
                 dataStore.setAccessibilityWasEnabled(true)
             }
         }
@@ -1587,7 +1469,7 @@ class ProtectorRepository(private val context: Context) {
             lastLoggedReadAccount = null
             lastLockedAccountPromptNumber = ""
             multiAccountVerifyState = MultiAccountVerifyState.VERIFY
-            if (hadLocked && anyAccountReset && !anchor.testingBypassEnabled) {
+            if (hadLocked && anyAccountReset) {
                 logEvent(
                     "MULTI_ACCOUNT",
                     "Multi-Account session reset (${sessionEval.sessionType.label}): unlocked ready accounts",
@@ -1624,7 +1506,6 @@ class ProtectorRepository(private val context: Context) {
 
         if (multiEnabled &&
             snapshot.isMt5Foreground &&
-            !anchor.testingBypassEnabled &&
             licenseActiveNow &&
             anchor.protectionStarted &&
             !anchor.tamperDetected &&
@@ -1810,7 +1691,7 @@ class ProtectorRepository(private val context: Context) {
         var effectiveSessionState = if (allowDisciplineMutation) result.updatedState else currentSessionState
         var allAccountsLockedNow = allAccountsLockedBeforeEval
 
-        if (multiEnabled && !anchor.testingBypassEnabled && allowDisciplineMutation && verifiedAccountNumber != null) {
+        if (multiEnabled && allowDisciplineMutation && verifiedAccountNumber != null) {
             val targetAccNum = verifiedAccountNumber!!
             if (effectiveSessionState.isSessionLocked) {
                 val targetReason = effectiveSessionState.lockReason.ifBlank { "Account risk limit reached" }
@@ -1906,14 +1787,14 @@ class ProtectorRepository(private val context: Context) {
             )
         }
 
-        if (!anchor.testingBypassEnabled && allowDisciplineMutation) {
+        if (allowDisciplineMutation) {
             dao.upsertSessionState(effectiveSessionState)
             for ((cat, msg) in result.logs) {
                 logEvent(cat, msg, trustedMs)
             }
         }
 
-        if (result.triggerDrawdownAlarm && !anchor.testingBypassEnabled && allowDisciplineMutation) {
+        if (result.triggerDrawdownAlarm && allowDisciplineMutation) {
             AlertNotifier.triggerAlarmVibrationAndSound(context)
             if (multiEnabled && alarmAccountNumber != null) {
                 if (allAccountsLockedNow) {
@@ -2000,7 +1881,6 @@ class ProtectorRepository(private val context: Context) {
         var multiOverlaySpec: MultiAccountOverlaySpec? = null
 
         val overlayToShow = when {
-            anchor.testingBypassEnabled -> OverlayDecision(type = OverlayType.NONE)
             !licenseActiveNow -> OverlayDecision(type = OverlayType.NONE)
 
             anchor.protectionStarted && shouldBlockSettingsPage && matchingGuardControl != null -> {
@@ -2022,7 +1902,7 @@ class ProtectorRepository(private val context: Context) {
                 )
             }
 
-            anchor.protectionStarted && snapshot.isMt5Foreground && (snapshot.isLandscape || overlayController.isDeviceLandscape()) && perms.overlayGranted -> {
+            anchor.protectionStarted && snapshot.isMt5Foreground && overlayController.isDeviceLandscape() && perms.overlayGranted -> {
                 OverlayDecision(
                     type = OverlayType.PORTRAIT_ONLY_LOCK,
                     title = "Portrait Mode Only",
@@ -2209,7 +2089,16 @@ class ProtectorRepository(private val context: Context) {
             snapshot.monitorBlockRects
         }
 
+        val prevOverlayType = currentOverlayType
         currentOverlayType = overlayToShow.type
+        if (overlayToShow.type != OverlayType.NONE &&
+            isFullLockOverlayActive() &&
+            prevOverlayType != overlayToShow.type
+        ) {
+            lastFullOverlayShownElapsedMs = SessionClock.elapsedRealtime()
+        } else if (overlayToShow.type == OverlayType.NONE) {
+            lastFullOverlayShownElapsedMs = 0L
+        }
         mainHandler.post {
             if (specToRender != null && (
                     overlayToShow.type == OverlayType.MULTI_ACCOUNT_VERIFY ||
@@ -2302,9 +2191,9 @@ class ProtectorRepository(private val context: Context) {
             mt5Snapshot = snapshot,
             permissions = perms.copy(accessibilityEnabled = effectiveAccessibility),
             overlayDecision = overlayToShow,
-            sessionLocked = if (anchor.testingBypassEnabled) false else ((if (multiEnabled) allAccountsLockedNow else effectiveSessionState.isSessionLocked) || anchor.tamperDetected),
-            sessionLockReason = if (anchor.testingBypassEnabled) "" else if (anchor.tamperDetected) "Time tamper lock: ${anchor.tamperReason}" else if (multiEnabled && allAccountsLockedNow) "All registered accounts are locked for this session." else effectiveSessionState.lockReason,
-            monitorLockActive = if (anchor.testingBypassEnabled) false else effectiveSessionState.isMonitorLockActive,
+            sessionLocked = (if (multiEnabled) allAccountsLockedNow else effectiveSessionState.isSessionLocked) || anchor.tamperDetected,
+            sessionLockReason = if (anchor.tamperDetected) "Time tamper lock: ${anchor.tamperReason}" else if (multiEnabled && allAccountsLockedNow) "All registered accounts are locked for this session." else effectiveSessionState.lockReason,
+            monitorLockActive = effectiveSessionState.isMonitorLockActive,
             countdownActive = effectiveSessionState.countdownActive,
             countdownRemainingSeconds = countdownSec,
             countdownTriggerPnl = effectiveSessionState.countdownTriggerPnl,
@@ -2321,7 +2210,6 @@ class ProtectorRepository(private val context: Context) {
                 lastTrustedEpochMs = trustedMs
             ),
             protectionStarted = anchor.protectionStarted,
-            testingBypassEnabled = anchor.testingBypassEnabled,
             appLock = AppLockState(
                 enabled = anchor.appLockEnabled,
                 lockMt5Enabled = anchor.appLockMt5Enabled,
@@ -2495,14 +2383,14 @@ class ProtectorRepository(private val context: Context) {
             maxOf(nowWall, anchor.trustedWallClockMs)
         }
 
-        val effectiveTamper = if (anchor.testingBypassEnabled) anchor.tamperDetected else (anchor.tamperDetected || driftDetected)
+        val effectiveTamper = anchor.tamperDetected || driftDetected
         val effectiveReason = when {
-            !anchor.testingBypassEnabled && driftDetected -> driftReason
+            driftDetected -> driftReason
             effectiveTamper -> anchor.tamperReason
             else -> ""
         }
 
-        if (driftDetected && !anchor.testingBypassEnabled) {
+        if (driftDetected) {
             logEvent("TAMPER", "Manual clock jump ignored & locked: $driftReason", trustedMs)
         }
 
@@ -2625,7 +2513,6 @@ class ProtectorRepository(private val context: Context) {
     }
 
     private suspend fun logEvent(category: String, message: String, epochMs: Long) {
-        if (testingBypassCached || dataStore.getAnchor().testingBypassEnabled) return
         dao.insertEvent(
             EventLogEntity(
                 timestampEpochMs = epochMs,

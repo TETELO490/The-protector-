@@ -243,7 +243,7 @@ fun SetupPermissionsScreen(
                 border = BorderStroke(1.dp, EmberAmber)
             ) {
                 Text(
-                    text = "BACK TO APP (TESTING BYPASS ON)",
+                    text = "BACK TO APP",
                     color = EmberAmber,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp
